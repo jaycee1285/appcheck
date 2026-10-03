@@ -142,9 +142,15 @@ impl Task {
             changed = true;
             match event {
                 dialog::Event::Message(text) => {
-                    if text.contains(" failed:") {
-                        self.failures.push(text.clone());
+                    if text.trim().contains('\n') {
+                        self.body = text.trim().into();
+                        self.scroll = 0;
+                    } else {
+                        self.status = text.trim().into();
                     }
+                }
+                dialog::Event::Failure(text) => {
+                    self.failures.push(text.clone());
                     if text.trim().contains('\n') {
                         self.body = text.trim().into();
                         self.scroll = 0;
@@ -381,6 +387,7 @@ impl Task {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dialog::Dialog;
 
     #[test]
     fn wrapped_rows_count_word_breaks_and_oversized_words() {
@@ -411,5 +418,26 @@ mod tests {
         assert_eq!(max(rows, view), 37);
         view = 100;
         assert_eq!(max(rows, view), 0);
+    }
+
+    #[test]
+    fn source_diagnostics_do_not_become_task_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.toml");
+        std::fs::write(&path, "schema_version = 1\n").unwrap();
+        let ledger = Ledger::open(&path).unwrap();
+        let mut task = Task::start(ledger.clone(), |_ledger, dialog| {
+            dialog.message("github source check\nCargo registry lookup failed: no crate".into());
+            dialog.failure("other app failed: download error".into());
+            Ok("Review complete".into())
+        });
+        let mut updated = ledger;
+        while !task.done {
+            task.poll(&mut updated);
+            std::thread::yield_now();
+        }
+        let (_, failures) = task.body.split_once("\n\nFailures\n").unwrap();
+        assert_eq!(failures, "other app failed: download error\n\nReview complete");
+        assert_eq!(task.status, "Complete.");
     }
 }

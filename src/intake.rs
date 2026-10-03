@@ -121,6 +121,21 @@ fn installer(name: &str) -> Option<&'static str> {
     }
 }
 
+fn release_recipe(forge_kind: &str, install_kind: &str, repo: String, asset_name: &str, tag: &str, destination: String) -> Recipe {
+    Recipe {
+        source: forge_kind.into(),
+        repo,
+        asset: asset_pattern(asset_name, tag),
+        installer: install_kind.into(),
+        destination,
+        os: std::env::consts::OS.into(),
+        arch: std::env::consts::ARCH.into(),
+        clean_filename: false,
+        member: (!matches!(install_kind, "binary-copy" | "appimage")).then(|| "pending".into()),
+        ..Recipe::default()
+    }
+}
+
 fn matches_machine(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     if ["windows", "darwin", "macos", "apple"].iter().any(|platform| name.contains(platform)) {
@@ -328,8 +343,8 @@ fn interactive_with_release(
             url
         }
     };
-    let (kind, repo) = forge_source(&input)?;
-    let host = match kind { "github" => "github.com", "codeberg" => "codeberg.org", _ => "gitlab.com" };
+    let (forge_kind, repo) = forge_source(&input)?;
+    let host = match forge_kind { "github" => "github.com", "codeberg" => "codeberg.org", _ => "gitlab.com" };
     let identity = normalize_identity(&format!("https://{host}/{repo}"));
     let existing = ledger
         .apps
@@ -350,7 +365,7 @@ fn interactive_with_release(
         );
         app
     } else {
-        ensure!(kind == "github", "Add a record for this forge first, then run c to review its release");
+        ensure!(forge_kind == "github", "Add a record for this forge first, then run c to review its release");
         say!(dialog, "Looking up {repo}…");
         let output = crate::work::output(
             Command::new("gh")
@@ -441,7 +456,7 @@ fn interactive_with_release(
         release
     } else {
         say!(dialog, "\nLooking up latest stable release…");
-        forge_release(kind, &repo, dialog)?
+        forge_release(forge_kind, &repo, dialog)?
     };
     if dialog.cancelled() {
         return cancel();
@@ -449,7 +464,7 @@ fn interactive_with_release(
     let mut assets: Vec<_> = release
         .assets
         .iter()
-        .filter(|a| installer(&a.name).is_some_and(|method| kind != "gitlab" || matches!(method, "binary-copy" | "appimage")))
+        .filter(|a| installer(&a.name).is_some_and(|method| forge_kind != "gitlab" || matches!(method, "binary-copy" | "appimage")))
         .cloned()
         .collect();
     assets.sort_by_key(|a| (!matches_machine(&a.name), a.name.clone()));
@@ -483,18 +498,8 @@ fn interactive_with_release(
     let asset = &assets[choice];
     let kind = installer(&asset.name).unwrap();
     let bin_dir = std::env::var("APPTRACK_BIN_DIR").unwrap_or_else(|_| "~/.local/bin".into());
-    let mut recipe = Recipe {
-        source: kind.into(),
-        repo,
-        asset: asset_pattern(&asset.name, &release.tag_name),
-        installer: kind.into(),
-        destination: format!("{bin_dir}/{}", app.identity.rsplit('/').next().unwrap()),
-        os: std::env::consts::OS.into(),
-        arch: std::env::consts::ARCH.into(),
-        clean_filename: false,
-        member: (!matches!(kind, "binary-copy" | "appimage")).then(|| "pending".into()),
-        ..Recipe::default()
-    };
+    let mut recipe = release_recipe(forge_kind, kind, repo, &asset.name, &release.tag_name,
+        format!("{bin_dir}/{}", app.identity.rsplit('/').next().unwrap()));
     app.recipe = Some(recipe.clone());
     // Reuse the installer planner to validate the selected asset URL and digest
     // before making any download request. Member selection follows inspection.
@@ -714,6 +719,24 @@ fn interactive_with_release(
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn wake_archive_keeps_github_as_source_when_planned() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let asset = "wake-0.8.6-linux-amd64.tar.gz";
+        let mut app = draft("iAmCorey/Wake", "wake", "AI Workspaces", "session browser");
+        app.recipe = Some(release_recipe("github", "tar.gz", "iAmCorey/Wake".into(),
+            asset, "v0.8.6", dir.path().join("wake").to_string_lossy().into_owned()));
+        let recipe = app.recipe.as_ref().unwrap();
+        assert_eq!(recipe.source, "github");
+        assert_eq!(recipe.installer, "tar.gz");
+        let release = update::Release { tag_name: "v0.8.6".into(), is_prerelease: false,
+            assets: vec![update::Asset { name: asset.into(),
+                api_url: "https://api.github.com/repos/iAmCorey/Wake/releases/assets/602599119".into(),
+                size: 31_866_273, digest: None }] };
+        assert_eq!(update::make_plan(&app, 0, release)?.asset.name, asset);
+        Ok(())
+    }
 
     struct NoPrompt;
 

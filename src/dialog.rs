@@ -13,6 +13,9 @@ static NEVER_CANCEL: AtomicBool = AtomicBool::new(false);
 
 pub trait Dialog: Sync {
     fn message(&self, text: String);
+    fn failure(&self, text: String) {
+        self.message(text);
+    }
     fn prompt(&self, label: &str, default: &str) -> Result<Option<String>>;
     fn choose(
         &self,
@@ -48,6 +51,7 @@ impl Dialog for Console {
 
 pub enum Event {
     Message(String),
+    Failure(String),
     Prompt {
         label: String,
         default: String,
@@ -82,6 +86,9 @@ impl Bridge {
 impl Dialog for Bridge {
     fn message(&self, text: String) {
         let _ = self.tx.send(Event::Message(text));
+    }
+    fn failure(&self, text: String) {
+        let _ = self.tx.send(Event::Failure(text));
     }
     fn prompt(&self, label: &str, default: &str) -> Result<Option<String>> {
         self.ask(label, default, vec![])
@@ -264,7 +271,7 @@ pub fn install(ledger: &mut Ledger, plans: &[batch::Plan], dialog: &dyn Dialog) 
             Err(error) => {
                 counts.failed += 1;
                 let detail = format!("{error:#}");
-                dialog.message(format!("{} failed: {detail}", plan.name));
+                dialog.failure(format!("{} failed: {detail}", plan.name));
                 ledger.record_failure(plan.index, "update", &detail)?;
             }
         }
@@ -288,7 +295,7 @@ pub fn install(ledger: &mut Ledger, plans: &[batch::Plan], dialog: &dyn Dialog) 
             Err(error) => {
                 counts.failed += 1;
                 let detail = format!("{error:#}");
-                dialog.message(format!("{} failed: {detail}", plan.name));
+                dialog.failure(format!("{} failed: {detail}", plan.name));
                 ledger.record_failure(plan.index, "update", &detail)?;
             }
         }
@@ -312,7 +319,7 @@ pub fn install(ledger: &mut Ledger, plans: &[batch::Plan], dialog: &dyn Dialog) 
             Err(error) => {
                 counts.failed += 1;
                 let detail = format!("{error:#}");
-                dialog.message(format!("{} failed: {detail}", plan.name));
+                dialog.failure(format!("{} failed: {detail}", plan.name));
                 ledger.record_failure(plan.index, "update", &detail)?;
             }
         }
@@ -413,7 +420,7 @@ fn install_with(
                 Ok(()) => succeeded += 1,
                 Err(error) => {
                     failed += 1;
-                    dialog.message(format!("{} failed: {error:#}", plan.name));
+                    dialog.failure(format!("{} failed: {error:#}", plan.name));
                     ledger.record_failure(plan.index, "update", &format!("{error:#}"))?;
                 }
             }
