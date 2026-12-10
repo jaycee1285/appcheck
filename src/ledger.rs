@@ -55,6 +55,8 @@ pub struct App {
     pub nix_migration: Option<NixMigration>,
     pub launch_check: Option<LaunchCheck>,
     pub trial: Option<Trial>,
+    /// The same trial run against a candidate nix-ld library set.
+    pub trial_candidate: Option<Trial>,
 }
 
 /// `[apps.launch_check]`, written by `launch-check`/`launch-all`.
@@ -96,8 +98,11 @@ pub struct Trial {
     pub verdict: String,
     #[serde(default)]
     pub detail: String,
+    /// A window mapped (true) or it answered `--version` without one (false).
+    pub gui: Option<bool>,
+    /// Sonames the activated nix-ld lacks for this binary's DT_NEEDED closure.
     #[serde(default)]
-    pub system: String,
+    pub needs_libs: Vec<String>,
 }
 
 impl Trial {

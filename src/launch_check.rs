@@ -239,7 +239,17 @@ fn sandboxed(stage: &Stage, home: &Path, program: &str, args: &[String], fhs: Op
     if let Some(display) = stage.x_display() {
         set("DISPLAY", display.as_ref());
     }
-    for key in ["PATH", "LANG", "LC_ALL", "NIX_LD", "NIX_LD_LIBRARY_PATH", "XDG_DATA_DIRS", "LOCALE_ARCHIVE", "FONTCONFIG_FILE"] {
+    // A candidate library set is usually an out-link symlink (often under /tmp,
+    // which the sandbox hides); pass its resolved store paths instead.
+    if let Ok(dirs) = std::env::var("NIX_LD_LIBRARY_PATH") {
+        let resolved: Vec<String> = dirs
+            .split(':')
+            .filter(|d| !d.is_empty())
+            .map(|d| fs::canonicalize(d).map(|p| p.display().to_string()).unwrap_or_else(|_| d.to_string()))
+            .collect();
+        set("NIX_LD_LIBRARY_PATH", resolved.join(":").as_ref());
+    }
+    for key in ["PATH", "LANG", "LC_ALL", "NIX_LD", "XDG_DATA_DIRS", "LOCALE_ARCHIVE", "FONTCONFIG_FILE"] {
         if let Some(val) = std::env::var_os(key) {
             set(key, &val);
         }

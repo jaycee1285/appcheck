@@ -1370,7 +1370,8 @@ fn handle(
         KeyCode::Char('T') if app.is_some() => {
             let index = app.unwrap();
             state.mode = Mode::Task(Box::new(crate::ui_task::Task::start(ledger.clone(), move |ledger, dialog| {
-                crate::trial::trial_with(ledger, Some(index), &|line| dialog.message(line), dialog.cancel_flag())
+                let options = crate::trial::Options { candidate: false, discover: true, cargo: true };
+                crate::trial::trial_with(ledger, Some(index), options, &|line| dialog.message(line), dialog.cancel_flag())
             })));
         }
         KeyCode::Char('n') if app.is_some() => {

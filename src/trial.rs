@@ -1,37 +1,81 @@
-//! Try before install: put every uninstalled forge recipe through a real install
-//! into a throwaway tree, then the launch check (GUI) or `--version` (terminal),
-//! and record what happened on the real record as `[apps.trial]`.
+//! Try before install: put uninstalled apps through a real install into a
+//! throwaway tree, run every installed binary through the headless launch check
+//! (a window flags it GUI, whatever its launch record says), fall back to
+//! `--version`, and record what happened on the real record.
+//!
+//! Modes:
+//! - default: uninstalled forge recipes, activated nix-ld → `[apps.trial]`.
+//! - `--candidate`: same, but run with NIX_LD_LIBRARY_PATH pointed at a candidate
+//!   library set (`nix build ./nixld-candidate`) → `[apps.trial_candidate]`, so
+//!   "works today" is never overwritten by "works after adding libraries".
+//! - `--discover`: also recipe-less GitHub records, with an automatic asset pick.
+//!   The pick is trial evidence only and is never saved as a recipe (ambiguity
+//!   still goes to John).
 //!
 //! The real ledger gains only trial receipts: no recipe, launch, provenance or
 //! installed path changes, and nothing lands in `~/.local/bin`. The throwaway
-//! tree (under `~/.cache/apptrack`, not tmpfs-backed and visible read-only inside
-//! the launch sandbox) is removed afterwards; screenshots and the contact sheet
-//! stay in `~/syncthing/tmp/apptrack-trial-<unix>/`.
+//! tree (under `~/.cache/apptrack`, visible read-only inside the launch sandbox)
+//! is removed afterwards; screenshots and the contact sheet stay in
+//! `~/syncthing/tmp/apptrack-trial-<unix>/`.
 use crate::{
-    batch,
+    archive, batch,
     launch_check,
     ledger::{Disposition, Ledger, expand_path},
     update,
 };
 use anyhow::{Context, Result, ensure};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
-    path::Path,
-    sync::atomic::AtomicBool,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 use toml_edit::{Array, Item, Table, value};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Options {
+    pub candidate: bool,
+    pub discover: bool,
+    /// Also build cargo recipes into the trial tree (slow; run inside
+    /// `nix develop ./nixld-candidate#build` so crates find their -dev libraries).
+    pub cargo: bool,
+}
 
 /// Why an app was or was not tried.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Candidacy {
     Try,
+    TryCargo,
+    Discover(String),
     Installed,
     NotForge(String),
 }
 
+fn github_repo(identity: &str) -> Option<String> {
+    let rest = identity.strip_prefix("https://github.com/")?;
+    let mut parts = rest.trim_end_matches('/').split('/');
+    let (owner, repo) = (parts.next()?, parts.next()?);
+    (update::safe_name(owner) && update::safe_name(repo) && parts.next().is_none()).then(|| format!("{owner}/{repo}"))
+}
+
 pub(crate) fn candidacy(app: &crate::ledger::App) -> Candidacy {
-    let Some(recipe) = &app.recipe else { return Candidacy::NotForge("no recipe".into()) };
+    let Some(recipe) = &app.recipe else {
+        if app.installed_paths.iter().any(|p| expand_path(p).exists()) {
+            return Candidacy::Installed;
+        }
+        return match github_repo(&app.identity) {
+            Some(repo) => Candidacy::Discover(repo),
+            None => Candidacy::NotForge("no recipe".into()),
+        };
+    };
+    if recipe.source == "cargo" && recipe.installer == "cargo-install" {
+        let root = expand_path(recipe.root.as_deref().unwrap_or("~/.cargo"));
+        return if !recipe.bins.is_empty() && recipe.bins.iter().all(|bin| root.join("bin").join(bin).exists()) {
+            Candidacy::Installed
+        } else {
+            Candidacy::TryCargo
+        };
+    }
     if !matches!(recipe.source.as_str(), "github" | "gitlab" | "codeberg") || !update::supported_installer(&recipe.installer) {
         return Candidacy::NotForge(format!("{} {}", recipe.source, recipe.installer));
     }
@@ -47,6 +91,8 @@ fn file_name(path: &str) -> String {
 
 /// Rewrite one record so its recipe and launch point into the trial tree.
 /// Launch words that name the old destination, or a companion beside it, follow.
+/// A record without a launch gets one aimed at the destination, so the window
+/// check can tell GUI from CLI.
 pub(crate) fn retarget(app: &mut Table, root: &Path) -> Result<()> {
     let recipe = app.get_mut("recipe").and_then(Item::as_table_mut).context("No recipe")?;
     let old_dest = expand_path(recipe.get("destination").and_then(Item::as_str).context("No destination")?);
@@ -71,37 +117,204 @@ pub(crate) fn retarget(app: &mut Table, root: &Path) -> Result<()> {
         }
         word.to_string()
     };
-    if let Some(launch) = app.get_mut("launch").and_then(Item::as_table_mut) {
-        if let Some(program) = launch.get("program").and_then(Item::as_str).map(str::to_string) {
-            launch["program"] = value(map(&program));
+    match app.get_mut("launch").and_then(Item::as_table_mut) {
+        Some(launch) => {
+            if let Some(program) = launch.get("program").and_then(Item::as_str).map(str::to_string) {
+                launch["program"] = value(map(&program));
+            }
+            if let Some(args) = launch.get("args").and_then(Item::as_array) {
+                let mapped: Array = args.iter().filter_map(|v| v.as_str()).map(map).collect();
+                launch["args"] = value(mapped);
+            }
         }
-        if let Some(args) = launch.get("args").and_then(Item::as_array) {
-            let mapped: Array = args.iter().filter_map(|v| v.as_str()).map(map).collect();
-            launch["args"] = value(mapped);
-        }
+        None => app["launch"] = Item::Table(default_launch(&new_dest, &installer)),
     }
     // The trial record must not claim the real installation's paths.
     app["installed_paths"] = value(Array::new());
     Ok(())
 }
 
+/// Cargo recipes install under `root/bin`; move the root into the trial tree and
+/// follow launch words that named the old root's binaries.
+pub(crate) fn retarget_cargo(app: &mut Table, root: &Path) -> Result<PathBuf> {
+    let recipe = app.get_mut("recipe").and_then(Item::as_table_mut).context("No recipe")?;
+    let old_root = expand_path(recipe.get("root").and_then(Item::as_str).unwrap_or("~/.cargo"));
+    let first_bin = recipe.get("bins").and_then(Item::as_array).and_then(|a| a.get(0)).and_then(|v| v.as_str()).context("Cargo recipe has no bins")?.to_string();
+    let new_root = root.join("cargo");
+    fs::create_dir_all(new_root.join("bin"))?;
+    recipe["root"] = value(new_root.to_string_lossy().as_ref());
+    let map = |word: &str| -> String {
+        let expanded = expand_path(word);
+        match expanded.strip_prefix(old_root.join("bin")) {
+            Ok(rest) => new_root.join("bin").join(rest).to_string_lossy().into_owned(),
+            Err(_) => word.to_string(),
+        }
+    };
+    let dest = new_root.join("bin").join(&first_bin);
+    match app.get_mut("launch").and_then(Item::as_table_mut) {
+        Some(launch) => {
+            if let Some(program) = launch.get("program").and_then(Item::as_str).map(str::to_string) {
+                launch["program"] = value(map(&program));
+            }
+            if let Some(args) = launch.get("args").and_then(Item::as_array) {
+                let mapped: Array = args.iter().filter_map(|v| v.as_str()).map(map).collect();
+                launch["args"] = value(mapped);
+            }
+        }
+        None => app["launch"] = Item::Table(default_launch(&dest, "cargo-install")),
+    }
+    app["installed_paths"] = value(Array::new());
+    Ok(dest)
+}
+
+fn default_launch(dest: &Path, installer: &str) -> Table {
+    let mut launch = Table::new();
+    let dest = dest.to_string_lossy().into_owned();
+    match installer {
+        "appimage" => {
+            launch["program"] = value("appimage-run");
+            launch["args"] = value(Array::from_iter([dest.as_str()]));
+        }
+        "appimage-appdir" => {
+            launch["program"] = value("appimage-run");
+            launch["args"] = value(Array::from_iter(["-w", dest.as_str()]));
+        }
+        _ => {
+            launch["program"] = value(dest);
+            launch["args"] = value(Array::new());
+        }
+    }
+    launch["gui"] = value(true);
+    launch
+}
+
+/// Rank Linux assets for an automatic trial pick: native archives first (musl
+/// before gnu), then .deb, bare binaries, and AppImages last (the repo's rule).
+pub(crate) fn rank_assets(names: &[String]) -> Vec<(String, &'static str)> {
+    let mut ranked: Vec<(u8, String, &'static str)> = names
+        .iter()
+        .filter(|n| crate::intake::matches_machine(n) || n.ends_with("_amd64.deb"))
+        .filter_map(|n| crate::intake::installer(n).map(|kind| (n, kind)))
+        .filter(|(n, _)| !n.to_ascii_lowercase().contains("debug"))
+        .map(|(n, kind)| {
+            let lower = n.to_ascii_lowercase();
+            let rank = match kind {
+                "tar.gz" | "tar.xz" | "zip" if lower.contains("musl") => 0,
+                "tar.gz" | "tar.xz" | "zip" => 1,
+                "deb" => 2,
+                "binary-copy" => 3,
+                _ => 4,
+            };
+            (rank, n.clone(), kind)
+        })
+        .collect();
+    ranked.sort();
+    ranked.into_iter().map(|(_, n, k)| (n, k)).collect()
+}
+
+/// Choose the primary member: the repo's own name, else the only one, else the first.
+pub(crate) fn pick_members(members: &[String], repo: &str) -> (String, Vec<String>) {
+    let want = repo.rsplit('/').next().unwrap_or(repo).to_ascii_lowercase();
+    let primary = members
+        .iter()
+        .find(|m| file_name(m).to_ascii_lowercase() == want)
+        .or_else(|| members.iter().find(|m| file_name(m).to_ascii_lowercase().starts_with(&want)))
+        .unwrap_or(&members[0])
+        .clone();
+    let mut seen: BTreeSet<String> = BTreeSet::from([file_name(&primary)]);
+    let companions = members
+        .iter()
+        .filter(|m| **m != primary && seen.insert(file_name(m)))
+        .take(3)
+        .cloned()
+        .collect();
+    (primary, companions)
+}
+
+/// Build a trial-only recipe for a recipe-less GitHub record, downloading the
+/// chosen asset once (reused by the install) to inspect archive members.
+fn discover(ledger: &Ledger, index: usize, repo: &str, root: &Path, cancel: &AtomicBool) -> Result<(Table, PathBuf)> {
+    let release = update::release_cancellable(repo, cancel)?;
+    let names: Vec<String> = release.assets.iter().map(|a| a.name.clone()).collect();
+    let (asset, kind) = rank_assets(&names).into_iter().next().context("No Linux x86_64 release asset to try")?;
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin)?;
+    let command = repo.rsplit('/').next().unwrap_or(repo).to_ascii_lowercase();
+    let mut recipe = update::Recipe {
+        source: "github".into(),
+        repo: repo.into(),
+        asset: asset.clone(),
+        installer: kind.into(),
+        destination: bin.join(&command).to_string_lossy().into_owned(),
+        os: std::env::consts::OS.into(),
+        arch: std::env::consts::ARCH.into(),
+        member: update::is_archive(kind).then(|| "pending".into()),
+        ..Default::default()
+    };
+    let mut app = ledger.apps[index].clone();
+    app.recipe = Some(recipe.clone());
+    let plan = update::make_plan(&app, index, release.clone())?;
+    let downloads = root.join("downloads");
+    fs::create_dir_all(&downloads)?;
+    let artifact = downloads.join(format!("{index}-{asset}"));
+    update::download_cancellable(&plan, &artifact, cancel)?;
+    update::verify_download(&artifact, &plan)?;
+    if update::is_archive(kind) {
+        let members = archive::binaries(&artifact, kind, &recipe.arch)?;
+        ensure!(!members.is_empty(), "No x86_64 ELF executable in {asset}");
+        let (primary, companions) = pick_members(&members, repo);
+        recipe.destination = bin.join(file_name(&primary)).to_string_lossy().into_owned();
+        recipe.member = Some(primary);
+        recipe.companions = companions;
+    }
+    let mut table = Table::new();
+    for (key, val) in [
+        ("source", &recipe.source),
+        ("repo", &recipe.repo),
+        ("asset", &recipe.asset),
+        ("installer", &recipe.installer),
+        ("destination", &recipe.destination),
+        ("os", &recipe.os),
+        ("arch", &recipe.arch),
+    ] {
+        table[key] = value(val.as_str());
+    }
+    if let Some(member) = &recipe.member {
+        table["member"] = value(member);
+    }
+    if !recipe.companions.is_empty() {
+        table["companions"] = value(recipe.companions.iter().map(String::as_str).collect::<Array>());
+    }
+    Ok((table, artifact))
+}
+
 #[derive(Debug, Default)]
 struct Outcome {
     release: Option<String>,
     asset: Option<String>,
+    picked: bool,
     stage: &'static str,
     verdict: String,
     detail: String,
+    gui: Option<bool>,
     screenshot: Option<String>,
+    needs_libs: Vec<String>,
 }
 
-pub fn trial(ledger: &mut Ledger, only: Option<usize>) -> Result<String> {
-    trial_with(ledger, only, &|line| eprintln!("{line}"), &AtomicBool::new(false))
+pub fn trial(ledger: &mut Ledger, only: Option<usize>, options: Options) -> Result<String> {
+    trial_with(ledger, only, options, &|line| eprintln!("{line}"), &AtomicBool::new(false))
 }
 
-pub fn trial_with(ledger: &mut Ledger, only: Option<usize>, progress: &dyn Fn(String), cancel: &AtomicBool) -> Result<String> {
-    let mut lines = Vec::new();
+pub fn trial_with(ledger: &mut Ledger, only: Option<usize>, options: Options, progress: &dyn Fn(String), cancel: &AtomicBool) -> Result<String> {
+    if options.candidate {
+        let dirs = std::env::var("NIX_LD_LIBRARY_PATH").unwrap_or_default();
+        ensure!(
+            !dirs.is_empty() && dirs != "/run/current-system/sw/share/nix-ld/lib",
+            "--candidate needs NIX_LD_LIBRARY_PATH pointed at a candidate set: `nix build ./nixld-candidate` then NIX_LD_LIBRARY_PATH=$PWD/result/lib"
+        );
+    }
     let mut indices = Vec::new();
+    let mut discovered: BTreeMap<usize, String> = BTreeMap::new();
     let mut not_tried: BTreeMap<String, usize> = BTreeMap::new();
     for (index, app) in ledger.apps.iter().enumerate() {
         if only.is_some_and(|o| o != index) || (only.is_none() && app.disposition == Disposition::Archived) {
@@ -109,7 +322,14 @@ pub fn trial_with(ledger: &mut Ledger, only: Option<usize>, progress: &dyn Fn(St
         }
         match candidacy(app) {
             Candidacy::Try => indices.push(index),
-            Candidacy::Installed if only.is_some() => anyhow::bail!("{} is already installed at its recipe destination", app.name),
+            Candidacy::TryCargo if options.cargo || only.is_some() => indices.push(index),
+            Candidacy::TryCargo => *not_tried.entry("cargo (use --cargo inside nixld-candidate#build)".into()).or_default() += 1,
+            Candidacy::Discover(repo) if options.discover || only.is_some() => {
+                indices.push(index);
+                discovered.insert(index, repo);
+            }
+            Candidacy::Discover(_) => *not_tried.entry("no recipe (use --discover)".into()).or_default() += 1,
+            Candidacy::Installed if only.is_some() => anyhow::bail!("{} is already installed", app.name),
             Candidacy::Installed => {}
             Candidacy::NotForge(why) => {
                 if only.is_some() {
@@ -119,116 +339,208 @@ pub fn trial_with(ledger: &mut Ledger, only: Option<usize>, progress: &dyn Fn(St
             }
         }
     }
-    ensure!(!indices.is_empty(), "Nothing to try: every forge recipe is already installed");
+    ensure!(!indices.is_empty(), "Nothing to try");
 
     let cache = expand_path("~/.cache/apptrack");
     fs::create_dir_all(&cache)?;
     let root = tempfile::Builder::new().prefix("trial-").tempdir_in(&cache)?;
+    let mut outcomes: BTreeMap<usize, Outcome> = BTreeMap::new();
     let mut doc = ledger.document();
+    let mut predownloaded: BTreeMap<usize, PathBuf> = BTreeMap::new();
+    let mut cargo_dests: BTreeMap<usize, PathBuf> = BTreeMap::new();
     for &index in &indices {
         let app = doc["apps"].as_array_of_tables_mut().context("apps must be tables")?.get_mut(index).context("Missing app")?;
-        retarget(app, root.path())?;
+        if let Some(repo) = discovered.get(&index) {
+            progress(format!("{}: picking a Linux asset from {repo}…", ledger.apps[index].name));
+            match discover(ledger, index, repo, root.path(), cancel) {
+                Ok((recipe, artifact)) => {
+                    let installer = recipe.get("installer").and_then(Item::as_str).unwrap_or_default().to_string();
+                    let dest = PathBuf::from(recipe.get("destination").and_then(Item::as_str).unwrap_or_default());
+                    app["recipe"] = Item::Table(recipe);
+                    // A discovered record's old launch (if any) points nowhere useful.
+                    app["launch"] = Item::Table(default_launch(&dest, &installer));
+                    app["installed_paths"] = value(Array::new());
+                    predownloaded.insert(index, artifact);
+                }
+                Err(error) => {
+                    outcomes.insert(index, Outcome { stage: "discover", verdict: "no-asset".into(), detail: format!("{error:#}"), picked: true, ..Default::default() });
+                }
+            }
+        } else if ledger.apps[index].recipe.as_ref().is_some_and(|r| r.source == "cargo") {
+            cargo_dests.insert(index, retarget_cargo(app, root.path())?);
+        } else {
+            retarget(app, root.path())?;
+        }
     }
     let trial_path = root.path().join("ledger.toml");
     fs::write(&trial_path, doc.to_string())?;
     let mut trial = Ledger::open(&trial_path)?;
 
-    let mut outcomes: BTreeMap<usize, Outcome> = BTreeMap::new();
     let mut installed = Vec::new();
     for &index in &indices {
-        ensure!(!cancel.load(std::sync::atomic::Ordering::Acquire), "Trial cancelled; nothing was installed for real");
+        if outcomes.contains_key(&index) {
+            continue;
+        }
+        ensure!(!cancel.load(Ordering::Acquire), "Trial cancelled; nothing was installed for real");
         let name = trial.apps[index].name.clone();
+        let picked = discovered.contains_key(&index);
         progress(format!("{name}: checking release…"));
         let plan = match batch::check_one(&trial, index, cancel) {
             Ok(batch::Plan::Github(plan) | batch::Plan::Gitlab(plan) | batch::Plan::Codeberg(plan)) => plan,
-            Ok(_) => unreachable!("trial candidates are forge recipes"),
+            Ok(batch::Plan::Cargo(plan)) => {
+                progress(format!("{name}: cargo building {} {} into the trial tree (slow)…", plan.package, plan.release));
+                let release = plan.release.clone();
+                match crate::cargo_strategy::apply(&mut trial, &plan, cancel, |line| progress(format!("{name}: {line}"))) {
+                    Ok(()) => {
+                        installed.push(index);
+                        outcomes.insert(index, Outcome { release: Some(release), stage: "installed", ..Default::default() });
+                    }
+                    Err(error) => {
+                        // Keep the compiler's own words: a missing -sys library is the usual cause.
+                        let detail = format!("{error:#}");
+                        let cause = detail.lines().find(|l| l.contains("error:") && !l.contains("could not compile")).unwrap_or("").trim().to_string();
+                        outcomes.insert(index, Outcome { release: Some(release), stage: "install", verdict: "build-failed".into(), detail: if cause.is_empty() { detail } else { cause }, ..Default::default() });
+                    }
+                }
+                continue;
+            }
+            Ok(_) => unreachable!("trial candidates are forge or cargo recipes"),
             Err(error) => {
-                progress(format!("{name}: plan failed"));
-                outcomes.insert(index, Outcome { stage: "plan", verdict: "recipe-broken".into(), detail: format!("{error:#}"), ..Default::default() });
+                outcomes.insert(index, Outcome { stage: "plan", verdict: "recipe-broken".into(), detail: format!("{error:#}"), picked, ..Default::default() });
                 continue;
             }
         };
         let release = plan.release.clone();
         let asset = plan.asset.name.clone();
         progress(format!("{name}: installing {release} ({} MB) into the trial tree…", plan.asset.size / 1_000_000));
-        let result = update::apply_in(&mut trial, &plan, &root.path().join("downloads"), &|_| {}, |plan, target| {
-            update::download_cancellable(plan, target, cancel)
+        let ready = predownloaded.get(&index).cloned();
+        let result = update::apply_in(&mut trial, &plan, &root.path().join("staging"), &|_| {}, |plan, target| match &ready {
+            Some(artifact) => fs::copy(artifact, target).map(|_| ()).map_err(Into::into),
+            None => update::download_cancellable(plan, target, cancel),
         });
+        if let Some(artifact) = ready {
+            let _ = fs::remove_file(artifact);
+        }
         match result {
             Ok(()) => {
                 installed.push(index);
-                outcomes.insert(index, Outcome { release: Some(release), asset: Some(asset), stage: "installed", ..Default::default() });
+                outcomes.insert(index, Outcome { release: Some(release), asset: Some(asset), picked, stage: "installed", ..Default::default() });
             }
             Err(error) => {
                 progress(format!("{name}: install failed"));
-                outcomes.insert(index, Outcome { release: Some(release), asset: Some(asset), stage: "install", verdict: "install-failed".into(), detail: format!("{error:#}"), ..Default::default() });
+                outcomes.insert(index, Outcome { release: Some(release), asset: Some(asset), picked, stage: "install", verdict: "install-failed".into(), detail: format!("{error:#}"), ..Default::default() });
             }
         }
     }
     let _ = fs::remove_dir_all(root.path().join("downloads"));
 
-    let out = launch_check::out_dir("trial")?;
-    let gui: Vec<usize> = installed.iter().copied().filter(|&i| trial.apps[i].launch.as_ref().is_some_and(|l| l.gui)).collect();
+    // Every installed binary gets the window check: a window means GUI, whatever
+    // the ledger's launch says. Terminal apps then answer --version.
+    let out = launch_check::out_dir(if options.candidate { "trial-candidate" } else { "trial" })?;
     let extra: Vec<String> = outcomes
         .iter()
         .filter(|(_, o)| o.stage != "installed")
         .map(|(i, o)| format!("{}: {} — {}", ledger.apps[*i].name, o.verdict, o.detail.lines().next().unwrap_or("")))
         .collect();
-    let (reports, _, _) = launch_check::run_batch(&mut trial, &gui, &out, &extra, progress)?;
-    for report in &reports {
-        let best = report.runs.iter().find(|r| r.verdict == "renders").unwrap_or(&report.runs[0]);
-        let outcome = outcomes.get_mut(&report.index).unwrap();
-        outcome.stage = "launched";
-        outcome.verdict = if best.context == "fhs" { format!("{} (fhs only)", best.verdict) } else { best.verdict.to_string() };
-        outcome.detail = best.detail.clone();
-        outcome.screenshot = best.screenshot.as_ref().map(|p| p.display().to_string());
-    }
-    // Terminal apps (and GUI launches the check could not run): does the program answer?
+    let (reports, _, _) = launch_check::run_batch(&mut trial, &installed, &out, &extra, progress)?;
+    let by_index: BTreeMap<usize, &launch_check::AppReport> = reports.iter().map(|r| (r.index, r)).collect();
     for &index in &installed {
-        let outcome = outcomes.get_mut(&index).unwrap();
-        if outcome.stage == "launched" {
-            continue;
-        }
-        let dest = expand_path(&trial.apps[index].recipe.as_ref().unwrap().destination);
         let app = &trial.apps[index];
-        if app.recipe.as_ref().is_some_and(|r| matches!(r.installer.as_str(), "appimage" | "appimage-appdir")) {
-            outcome.verdict = "installed".into();
-            outcome.detail = "AppImage terminal launch not exercised".into();
-            continue;
+        let recipe = app.recipe.as_ref().unwrap();
+        let dest = cargo_dests.get(&index).cloned().unwrap_or_else(|| expand_path(&recipe.destination));
+        let appimage = matches!(recipe.installer.as_str(), "appimage" | "appimage-appdir");
+        let outcome = outcomes.get_mut(&index).unwrap();
+        let best = by_index.get(&index).and_then(|r| r.runs.iter().find(|run| run.verdict == "renders").or(r.runs.first()));
+        if let Some(run) = best.filter(|run| run.verdict == "renders") {
+            outcome.stage = "launched";
+            outcome.verdict = if run.context == "fhs" { "renders (fhs only)".into() } else { "renders".into() };
+            outcome.detail = run.detail.clone();
+            outcome.gui = Some(true);
+            outcome.screenshot = run.screenshot.as_ref().map(|p| p.display().to_string());
+        } else {
+            let answer = if appimage { String::new() } else { crate::runtime_probe::run_version(&dest) };
+            if answer.starts_with("ok") {
+                outcome.stage = "ran";
+                outcome.verdict = "runs".into();
+                outcome.detail = answer;
+                outcome.gui = Some(false);
+            } else if let Some(run) = best {
+                outcome.stage = "launched";
+                outcome.verdict = run.verdict.to_string();
+                outcome.detail = run.detail.clone();
+                outcome.screenshot = run.screenshot.as_ref().map(|p| p.display().to_string());
+            } else {
+                outcome.verdict = "unchecked".into();
+                outcome.detail = "launch check could not start it".into();
+            }
         }
-        let answer = crate::runtime_probe::run_version(&dest);
-        outcome.stage = "ran";
-        outcome.verdict = if answer.starts_with("ok") { "runs".into() } else { "cli-failed".into() };
-        outcome.detail = answer;
+        // What the activated nix-ld still lacks for this binary (and its companions).
+        if !appimage {
+            let mut needs: BTreeSet<String> = crate::runtime_probe::missing_under_activated(&dest).into_iter().collect();
+            for companion in &recipe.companions {
+                needs.extend(crate::runtime_probe::missing_under_activated(&dest.with_file_name(file_name(companion))));
+            }
+            outcome.needs_libs = needs.into_iter().collect();
+        }
     }
 
-    save(ledger, &outcomes)?;
+    let table = if options.candidate { "trial_candidate" } else { "trial" };
+    save(ledger, &outcomes, table)?;
     drop(trial);
     drop(root); // sweep the throwaway installs
 
+    Ok(summary(ledger, &outcomes, &not_tried, &out, options))
+}
+
+fn summary(ledger: &Ledger, outcomes: &BTreeMap<usize, Outcome>, not_tried: &BTreeMap<String, usize>, out: &Path, options: Options) -> String {
     let mut tally: BTreeMap<String, usize> = BTreeMap::new();
-    for (index, outcome) in &outcomes {
+    let mut lines = Vec::new();
+    let mut unflagged_gui = Vec::new();
+    for (index, outcome) in outcomes {
         *tally.entry(outcome.verdict.clone()).or_default() += 1;
-        lines.push(format!("{:<22} {:<18} {}", ledger.apps[*index].name, outcome.verdict, outcome.detail.lines().next().unwrap_or("")));
+        let app = &ledger.apps[*index];
+        if outcome.gui == Some(true) && !app.launch.as_ref().is_some_and(|l| l.gui) {
+            unflagged_gui.push(app.name.clone());
+        }
+        lines.push(format!(
+            "{:<22} {:<18} {}{}{}",
+            app.name,
+            outcome.verdict,
+            outcome.detail.lines().next().unwrap_or(""),
+            if outcome.picked { " [auto-picked asset]" } else { "" },
+            if outcome.needs_libs.is_empty() { String::new() } else { format!(" [needs: {}]", outcome.needs_libs.join(", ")) }
+        ));
     }
-    let mut text = format!("Trial · {} uninstalled forge recipe(s), nothing installed for real\n", outcomes.len());
+    let mut text = format!(
+        "Trial{} · {} app(s), nothing installed for real\n",
+        if options.candidate { " with the candidate nix-ld set" } else { "" },
+        outcomes.len()
+    );
     for (verdict, count) in &tally {
         text.push_str(&format!("  {count:>3}  {verdict}\n"));
     }
+    if !unflagged_gui.is_empty() {
+        text.push_str(&format!("GUI apps not flagged GUI in the ledger ({}): {}\n", unflagged_gui.len(), unflagged_gui.join(", ")));
+    }
     if !not_tried.is_empty() {
-        text.push_str("Not tried (not a forge release recipe): ");
+        text.push_str("Not tried: ");
         text.push_str(&not_tried.iter().map(|(k, v)| format!("{v} {k}")).collect::<Vec<_>>().join(", "));
         text.push('\n');
     }
     text.push('\n');
     text.push_str(&lines.join("\n"));
-    text.push_str(&format!("\n\nReceipts: [apps.trial] on each record · Contact sheet: {}", out.join("index.html").display()));
-    Ok(text)
+    text.push_str(&format!(
+        "\n\nReceipts: [apps.{}] on each record · Contact sheet: {}",
+        if options.candidate { "trial_candidate" } else { "trial" },
+        out.join("index.html").display()
+    ));
+    text
 }
 
-fn save(ledger: &mut Ledger, outcomes: &BTreeMap<usize, Outcome>) -> Result<()> {
+fn save(ledger: &mut Ledger, outcomes: &BTreeMap<usize, Outcome>, table: &str) -> Result<()> {
     let mut doc = ledger.document();
     let system = std::fs::read_link("/run/current-system").map(|p| p.display().to_string()).unwrap_or_default();
+    let library_set = std::env::var("NIX_LD_LIBRARY_PATH").unwrap_or_default();
     for (index, outcome) in outcomes {
         let app = doc["apps"].as_array_of_tables_mut().context("apps must be tables")?.get_mut(*index).context("Missing app")?;
         let mut receipt = Table::new();
@@ -239,14 +551,26 @@ fn save(ledger: &mut Ledger, outcomes: &BTreeMap<usize, Outcome>) -> Result<()> 
         if let Some(asset) = &outcome.asset {
             receipt["asset"] = value(asset);
         }
+        if outcome.picked {
+            receipt["asset_pick"] = value("automatic, trial only; not a reviewed recipe");
+        }
         receipt["stage"] = value(outcome.stage);
         receipt["verdict"] = value(&outcome.verdict);
         receipt["detail"] = value(&outcome.detail);
+        if let Some(gui) = outcome.gui {
+            receipt["gui"] = value(gui);
+        }
         if let Some(shot) = &outcome.screenshot {
             receipt["screenshot"] = value(shot);
         }
+        if !outcome.needs_libs.is_empty() {
+            receipt["needs_libs"] = value(outcome.needs_libs.iter().map(String::as_str).collect::<Array>());
+        }
         receipt["system"] = value(&system);
-        app["trial"] = Item::Table(receipt);
+        if table == "trial_candidate" {
+            receipt["library_set"] = value(&library_set);
+        }
+        app[table] = Item::Table(receipt);
     }
     let _lock = ledger.write_lock()?;
     ledger.save_locked(doc)
@@ -280,5 +604,50 @@ args = ["-u", "WAYLAND_DISPLAY", "/home/x/.local/bin/tool-gui", "--flag"]
         assert_eq!(doc["apps"][0]["launch"]["program"].as_str(), Some("env"));
         assert!(doc["apps"][0]["installed_paths"].as_array().unwrap().is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn records_without_a_launch_get_one_for_the_window_check() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut doc: toml_edit::DocumentMut = "[[apps]]\n[apps.recipe]\ndestination = \"/x/bin/thing.AppImage\"\ninstaller = \"appimage\"\n".parse()?;
+        retarget(doc["apps"].as_array_of_tables_mut().unwrap().get_mut(0).unwrap(), root.path())?;
+        assert_eq!(doc["apps"][0]["launch"]["program"].as_str(), Some("appimage-run"));
+        assert_eq!(doc["apps"][0]["launch"]["gui"].as_bool(), Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_asset_pick_prefers_native_musl_and_leaves_appimage_last() {
+        if std::env::consts::ARCH != "x86_64" {
+            return;
+        }
+        let names: Vec<String> = [
+            "Tool_1.0_amd64.AppImage",
+            "tool-1.0-x86_64-unknown-linux-gnu.tar.gz",
+            "tool-1.0-x86_64-unknown-linux-musl.tar.gz",
+            "tool_1.0_amd64.deb",
+            "tool-1.0-aarch64-unknown-linux-gnu.tar.gz",
+            "tool-1.0-x86_64-pc-windows-msvc.zip",
+            "SHA256SUMS",
+        ]
+        .map(String::from)
+        .to_vec();
+        let ranked: Vec<_> = rank_assets(&names).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(ranked, [
+            "tool-1.0-x86_64-unknown-linux-musl.tar.gz",
+            "tool-1.0-x86_64-unknown-linux-gnu.tar.gz",
+            "tool_1.0_amd64.deb",
+            "Tool_1.0_amd64.AppImage",
+        ]);
+    }
+
+    #[test]
+    fn member_pick_prefers_the_repo_name() {
+        let members: Vec<String> = ["pkg/bin/helper", "pkg/bin/kirei", "pkg/bin/kirei-cli"].map(String::from).to_vec();
+        let (primary, companions) = pick_members(&members, "kaecho/kirei");
+        assert_eq!(primary, "pkg/bin/kirei");
+        assert_eq!(companions, ["pkg/bin/helper", "pkg/bin/kirei-cli"]);
+        assert_eq!(github_repo("https://github.com/kaecho/kirei").as_deref(), Some("kaecho/kirei"));
+        assert_eq!(github_repo("name:kite"), None);
     }
 }

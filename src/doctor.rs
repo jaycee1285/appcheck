@@ -162,14 +162,24 @@ pub fn runs_section(app: &App) -> String {
             }
         ));
     }
-    if let Some(trial) = &app.trial {
+    for (label, trial) in [("trial", &app.trial), ("trial with candidate nix-ld", &app.trial_candidate)] {
+        let Some(trial) = trial else { continue };
         lines.push(format!(
-            "trial {} {}: {} ({})",
+            "{label} {} {}: {} ({}){}",
             trial.release.as_deref().unwrap_or(""),
             trial.verdict,
             trial.detail.lines().next().unwrap_or(""),
-            ago(trial.tried_at_unix)
+            ago(trial.tried_at_unix),
+            match trial.gui {
+                Some(true) if !app.launch.as_ref().is_some_and(|l| l.gui) => " · opens a window: GUI, not flagged GUI in this record",
+                Some(true) => " · GUI",
+                Some(false) => " · terminal",
+                None => "",
+            }
         ));
+        if !trial.needs_libs.is_empty() {
+            lines.push(format!("  needs from nix-ld: {}", trial.needs_libs.join(", ")));
+        }
     }
     if lines.is_empty() {
         "not checked; `apptrack <app> launch-check` (installed) or `<app> trial` (not installed)".into()

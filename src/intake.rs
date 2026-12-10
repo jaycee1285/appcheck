@@ -90,7 +90,7 @@ fn forge_release(kind: &str, repo: &str, dialog: &dyn crate::dialog::Dialog) -> 
     }
 }
 
-fn installer(name: &str) -> Option<&'static str> {
+pub(crate) fn installer(name: &str) -> Option<&'static str> {
     if name.ends_with(".tar.gz") {
         Some("tar.gz")
     } else if name.ends_with(".tar.xz") {
@@ -139,7 +139,7 @@ fn release_recipe(forge_kind: &str, install_kind: &str, repo: String, asset_name
     }
 }
 
-fn matches_machine(name: &str) -> bool {
+pub(crate) fn matches_machine(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     if ["windows", "darwin", "macos", "apple"].iter().any(|platform| name.contains(platform)) {
         return false;
@@ -259,6 +259,7 @@ fn draft(repo: &str, name: &str, category: &str, description: &str) -> App {
         nix_migration: None,
         launch_check: None,
         trial: None,
+        trial_candidate: None,
     }
 }
 

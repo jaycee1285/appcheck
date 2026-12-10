@@ -281,6 +281,21 @@ fn run_once(prefix: &[&str], bin: &Path) -> String {
     }
 }
 
+/// Sonames this binary's DT_NEEDED closure lacks under the *activated* nix-ld
+/// directory, ignoring any NIX_LD_LIBRARY_PATH override (candidate trials set one).
+pub(crate) fn missing_under_activated(path: &Path) -> Vec<String> {
+    let nix_ld = Some(PathBuf::from("/run/current-system/sw/share/nix-ld/lib/ld.so")).filter(|p| p.exists());
+    let mut dirs = vec![PathBuf::from(NIX_LD_DEFAULT)];
+    if let Some(loader_dir) = nix_ld.as_ref().and_then(|p| fs::canonicalize(p).ok()).and_then(|p| p.parent().map(Path::to_path_buf)) {
+        dirs.push(loader_dir);
+    }
+    let runtime = Runtime { nix_ld, nix_ld_dirs: dirs };
+    match linkage(path, &runtime) {
+        Ok(link) => link.missing.into_iter().map(|m| m.split(' ').next().unwrap_or(&m).to_string()).collect(),
+        Err(_) => vec![],
+    }
+}
+
 /// `<bin> --version`, 5s, no stdin: "ok: …", "exit N: …", or why it did not run.
 pub(crate) fn run_version(bin: &Path) -> String {
     run_once(&[], bin)
