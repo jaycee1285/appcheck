@@ -520,6 +520,7 @@ mod tests {
             old_version: None,
             up_to_date: false,
             renamed_from: None,
+            companions: vec![],
         }))
     }
 

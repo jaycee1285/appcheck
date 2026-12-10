@@ -11,11 +11,13 @@ mod doctor;
 mod flatpak_strategy;
 mod gitlab_strategy;
 mod intake;
+mod launch_check;
 mod ledger;
 mod nix_strategy;
 mod nix_discovery;
 mod nix_migrate;
 mod removal;
+mod runtime_probe;
 mod ui;
 mod ui_task;
 mod update;
@@ -201,7 +203,7 @@ fn main() -> Result<()> {
             "Track — personal application ledger\n\napptrack [--file PATH]                 Open TUI\napptrack [--file PATH] --smoke         Open TUI with ledger and install targets isolated under /tmp\napptrack [--file PATH] <app> doctor    Diagnose one app\napptrack [--file PATH] <app> check     Read-only release plan\napptrack [--file PATH] <app> update    Plan, confirm, install\napptrack [--file PATH] <app> nix-check\n                                           Discover candidate and record evidence\napptrack [--file PATH] <app> nix-check PACKAGE\n                                           Classify one package without saving\napptrack [--file PATH] <app> nix-migrate\n                                           Confirm and add one verified absent package to tracked.nix\napptrack [--file PATH] <app> nix-remove\n                                           Confirm and remove a migrated declaration from tracked.nix\napptrack [--file PATH] check          Global plan; installs nothing, records failed checks (Using)\napptrack [--file PATH] update         Confirm global update (Using)\n  --include-considering               Also include Considering in global operations\napptrack [--file PATH] list            Category counts\n\nDirect Go installs: out of scope · Nix migration: landed\nAPPTRACK_FILE overrides ./apptrack.toml; APPTRACK_DOWNLOADS overrides ~/Downloads staging.\nIn the TUI: arrows browse, Enter details, / search, a add, U using, C considering, x archive, o launch, u update, n Nix lookup, m Nix migrate, g global update, G include Considering, c source check, r release check, R reload, ? help, q quit."
         );
         println!(
-            "\napptrack [--file PATH] add [URL]       Add/configure from GitHub\napptrack [--file PATH] <app> source    Review release and Cargo routes\napptrack [--file PATH] <app> install   Install one reviewed recipe; offer Using promotion\na/A: Add; e: edit selected record; c: check source routes; r: check release artifacts; R: reload; i: install selected. Ctrl-S saves record only.\nAPPTRACK_BIN_DIR overrides ~/.local/bin for new intake recipes."
+            "\napptrack [--file PATH] add [URL]       Add/configure from GitHub\napptrack [--file PATH] <app> source    Review release and Cargo routes\napptrack [--file PATH] <app> install   Install one reviewed recipe; offer Using promotion\napptrack [--file PATH] <app> probe [--run]\n                                           nix-ld linkage per installed executable; --run tries --version direct and via steam-run\napptrack [--file PATH] probe-all       Static linkage sweep over every installed app (read-only)\napptrack [--file PATH] <app> launch-check\napptrack [--file PATH] launch-all      Launch GUI apps in headless labwc (sandboxed), screenshot, record verdicts;\n                                           contact sheet in ~/syncthing/tmp (APPTRACK_LAUNCH_OUT). Run under `nix develop`.\napptrack [--file PATH] repair-members [--apply]\n                                           Template version-pinned archive members in recipes\na/A: Add; e: edit selected record; c: check source routes; r: check release artifacts; R: reload; i: install selected. Ctrl-S saves record only.\nAPPTRACK_BIN_DIR overrides ~/.local/bin for new intake recipes."
         );
         return Ok(());
     }
@@ -263,6 +265,37 @@ fn main() -> Result<()> {
         [query, command] if command == "source" => {
             let index = ledger.find(query)?;
             println!("{}", intake::configure_source(&mut ledger, index, &dialog::Console)?);
+            Ok(())
+        }
+        [command] if command == "launch-all" => {
+            println!("{}", launch_check::check(&mut ledger, None)?);
+            Ok(())
+        }
+        [query, command] if command == "launch-check" => {
+            let index = ledger.find(query)?;
+            println!("{}", launch_check::check(&mut ledger, Some(index))?);
+            Ok(())
+        }
+        [command] if command == "repair-members" => {
+            println!("{}", update::repair_members(&mut ledger, false)?);
+            Ok(())
+        }
+        [command, flag] if command == "repair-members" && flag == "--apply" => {
+            println!("{}", update::repair_members(&mut ledger, true)?);
+            Ok(())
+        }
+        [command] if command == "probe-all" => {
+            println!("{}", runtime_probe::sweep(&ledger));
+            Ok(())
+        }
+        [query, command] if command == "probe" => {
+            let index = ledger.find(query)?;
+            println!("{}", runtime_probe::probe(&mut ledger, index, false)?);
+            Ok(())
+        }
+        [query, command, flag] if command == "probe" && flag == "--run" => {
+            let index = ledger.find(query)?;
+            println!("{}", runtime_probe::probe(&mut ledger, index, true)?);
             Ok(())
         }
         [query, command] if command == "nix-check" => {

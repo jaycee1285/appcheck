@@ -29,6 +29,11 @@ pub struct Recipe {
     #[serde(default)]
     pub clean_filename: bool,
     pub member: Option<String>,
+    /// Further executables from the same archive (a GUI beside its CLI), each
+    /// installed beside `destination` under its own member filename. `member`
+    /// stays the primary: the launch target and the one `sha256` receipt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub companions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -83,6 +88,142 @@ pub struct Plan {
     pub old_version: Option<String>,
     pub up_to_date: bool,
     pub renamed_from: Option<String>,
+    pub companions: Vec<Companion>,
+}
+
+/// One extra archive executable, resolved against a release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Companion {
+    pub member: String,
+    pub destination: PathBuf,
+    pub previous_hash: Option<String>,
+}
+
+/// Template the release version out of an archive member path, per component,
+/// so `tool-1.2.0/bin/tool` survives the next release as `tool-{version}/bin/tool`.
+/// Only a whole token bounded by `-`/`_` (or the component's start) and by
+/// `-`/`_`/`.`/end may change; `glibc2.31` or a digit inside a name never does.
+/// Directories only: the final filename becomes the installed command name.
+pub(crate) fn member_pattern(member: &str, tag: &str) -> String {
+    let version = tag.strip_prefix('v').unwrap_or(tag);
+    let (dirs, file) = match member.rsplit_once('/') {
+        Some((dirs, file)) => (dirs, file),
+        None => return member.to_string(),
+    };
+    let templated = dirs
+        .split('/')
+        .map(|part| {
+            for (token, replacement) in [(tag, "{tag}"), (version, "{version}")] {
+                if token.is_empty() || !token.bytes().any(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let bytes = part.as_bytes();
+                if let Some((i, _)) = part.match_indices(token).find(|(i, _)| {
+                    let end = i + token.len();
+                    (*i == 0 || matches!(bytes[i - 1], b'-' | b'_'))
+                        && (end == bytes.len()
+                            || (b"-_".contains(&bytes[end]))
+                            || (bytes[end] == b'.' && !bytes.get(end + 1).is_some_and(u8::is_ascii_digit)))
+                }) {
+                    return format!("{}{}{}", &part[..i], replacement, &part[i + token.len()..]);
+                }
+            }
+            part.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("{templated}/{file}")
+}
+
+/// The one delimiter-bounded `v?N.N[.N…]` token in a member's directories,
+/// for recipes saved but never installed (no release to anchor on). Two
+/// distinct tokens are ambiguous and yield `None`.
+fn version_token(member: &str) -> Option<String> {
+    let dirs = member.rsplit_once('/')?.0;
+    let mut found: Vec<String> = Vec::new();
+    for part in dirs.split('/') {
+        for token in part.split(['-', '_']) {
+            let bare = token.strip_prefix('v').unwrap_or(token);
+            let pieces: Vec<_> = bare.split('.').collect();
+            if pieces.len() >= 2 && pieces.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) && !found.iter().any(|f| f == token) {
+                found.push(token.to_string());
+            }
+        }
+    }
+    (found.len() == 1).then(|| found.remove(0))
+}
+
+/// Rewrite every recipe whose archive member still pins a literal release
+/// version. The template must reproduce the stored member exactly at the
+/// installed release, or the recipe is left alone and reported.
+pub fn repair_members(ledger: &mut Ledger, apply: bool) -> Result<String> {
+    let mut doc = ledger.document();
+    let mut lines = Vec::new();
+    let mut changed = 0;
+    for (index, app) in ledger.apps.iter().enumerate() {
+        let Some(recipe) = &app.recipe else { continue };
+        let anchor = app.provenance.release.clone().or_else(|| app.version.clone());
+        let mut fix = |field: &str, value_in: &str| -> Option<String> {
+            if value_in.contains('{') {
+                return None;
+            }
+            // Prefer the installed release; fall back to the path's single version token.
+            let (release, template) = match anchor.clone().filter(|r| member_pattern(value_in, r) != value_in) {
+                Some(release) => {
+                    let template = member_pattern(value_in, &release);
+                    (release, template)
+                }
+                None => {
+                    // The real tag is unknown: `v{version}`/`{version}` resolve either way.
+                    let token = version_token(value_in)?;
+                    let bare = token.strip_prefix('v').unwrap_or(&token).to_string();
+                    let template = member_pattern(value_in, &format!("v{bare}")).replace("{tag}", "v{version}");
+                    (format!("v{bare}"), template)
+                }
+            };
+            (template != value_in && substitute(&template, &release) == value_in).then(|| {
+                lines.push(format!("{:<20} {field}: {value_in} → {template}", app.name));
+                template
+            })
+        };
+        let member = recipe.member.as_deref().and_then(|m| fix("member", m));
+        let companions: Vec<Option<String>> = recipe.companions.iter().map(|c| fix("companion", c)).collect();
+        if member.is_none() && companions.iter().all(Option::is_none) {
+            if let Some(m) = recipe.member.as_deref().filter(|m| !m.contains('{')) {
+                let dirs = m.rsplit_once('/').map_or("", |d| d.0);
+                let versionish = dirs.split(['/', '-', '_']).filter(|t| {
+                    let t = t.strip_prefix('v').unwrap_or(t);
+                    t.contains('.') && t.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                }).count();
+                if versionish > 1 {
+                    lines.push(format!("{:<20} unchanged: {m} (several version-like tokens; fix by hand)", app.name));
+                }
+            }
+            continue;
+        }
+        changed += 1;
+        let table = &mut doc["apps"][index]["recipe"];
+        if let Some(member) = member {
+            table["member"] = value(member);
+        }
+        if companions.iter().any(Option::is_some) {
+            let list: Array = recipe.companions.iter().zip(&companions).map(|(old, new)| new.clone().unwrap_or_else(|| old.clone())).collect();
+            table["companions"] = value(list);
+        }
+    }
+    if apply && changed > 0 {
+        let _lock = ledger.write_lock()?;
+        ledger.save_locked(doc)?;
+    }
+    Ok(format!(
+        "{}\n\n{changed} recipe(s) {}.",
+        lines.join("\n"),
+        if apply { "repaired" } else { "would be repaired; rerun with --apply to save" }
+    ))
+}
+
+fn member_filename(member: &str) -> &str {
+    member.rsplit('/').next().unwrap_or(member)
 }
 
 /// Fills `{tag}`, `{version}`, and `{version_underscores}` from a release tag.
@@ -136,7 +277,11 @@ pub(crate) fn safe_name(name: &str) -> bool {
 }
 
 pub fn supported_installer(installer: &str) -> bool {
-    matches!(installer, "binary-copy" | "tar.gz" | "tar.xz" | "zip" | "appimage" | "appimage-appdir")
+    matches!(installer, "binary-copy" | "tar.gz" | "tar.xz" | "zip" | "deb" | "appimage" | "appimage-appdir")
+}
+
+pub(crate) fn is_archive(installer: &str) -> bool {
+    matches!(installer, "tar.gz" | "tar.xz" | "zip" | "deb")
 }
 
 fn validate_recipe(recipe: &Recipe) -> Result<()> {
@@ -144,8 +289,22 @@ fn validate_recipe(recipe: &Recipe) -> Result<()> {
         ((recipe.source == "github" || recipe.source == "codeberg")
             && supported_installer(&recipe.installer))
             || (recipe.source == "gitlab" && matches!(recipe.installer.as_str(), "binary-copy" | "appimage" | "appimage-appdir")),
-        "Supported forge installers: GitHub/Codeberg binary-copy/tar.gz/tar.xz/zip/appimage/appimage-appdir; GitLab binary-copy/appimage/appimage-appdir"
+        "Supported forge installers: GitHub/Codeberg binary-copy/tar.gz/tar.xz/zip/deb/appimage/appimage-appdir; GitLab binary-copy/appimage/appimage-appdir"
     );
+    if !recipe.companions.is_empty() {
+        ensure!(is_archive(&recipe.installer), "Companion executables need an archive installer (tar.gz, tar.xz, zip or deb)");
+        let primary = recipe.member.as_deref().map(|m| substitute(m, "tag"));
+        let primary_file = recipe.destination.rsplit('/').next().unwrap_or_default();
+        let mut seen = vec![primary_file.to_string()];
+        for template in &recipe.companions {
+            let member = substitute(template, "tag");
+            crate::archive::validate_member(&member)?;
+            ensure!(primary.as_deref() != Some(member.as_str()), "Companion {member} repeats the primary member");
+            let file = member_filename(&member);
+            ensure!(!seen.iter().any(|f| f == file), "Two installed executables would both be named {file}");
+            seen.push(file.into());
+        }
+    }
     let parts: Vec<_> = recipe.repo.split('/').collect();
     ensure!(
         parts.len() >= 2 && parts.iter().all(|s| safe_name(s)),
@@ -378,7 +537,26 @@ pub(crate) fn make_plan(app: &App, index: usize, release: Release) -> Result<Pla
     } else {
         app.provenance.sha256.as_ref()
     };
-    let up_to_date = app.provenance.managed_by_apptrack
+    let parent = destination.parent().context("Destination has no parent")?;
+    let companions = recipe
+        .companions
+        .iter()
+        .map(|template| {
+            let member = substitute(template, &release.tag_name);
+            crate::archive::validate_member(&member)?;
+            let destination = parent.join(member_filename(&member));
+            let previous_hash = current_hash(&destination)?;
+            Ok(Companion { member, destination, previous_hash })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let companions_current = app.provenance.companions == companions.iter().map(|c| c.member.clone()).collect::<Vec<_>>()
+        && app.provenance.companion_sha256.len() == companions.len()
+        && companions.iter().all(|c| {
+            c.previous_hash.is_some()
+                && app.provenance.companion_sha256.get(&*c.destination.to_string_lossy()) == c.previous_hash.as_ref()
+        });
+    let up_to_date = companions_current
+        && app.provenance.managed_by_apptrack
         && app.provenance.release.as_deref() == Some(&release.tag_name)
         && app.provenance.installer.as_deref() == Some(&recipe.installer)
         && app.provenance.asset.as_deref() == Some(&asset.name)
@@ -415,13 +593,17 @@ pub(crate) fn make_plan(app: &App, index: usize, release: Release) -> Result<Pla
         old_version: app.version.clone(),
         up_to_date,
         renamed_from: None,
+        companions,
     };
     if plan.recipe.clean_filename {
         plan.clean_destination()?;
     }
     if plan.renamed_from.is_none() {
         if let Some(launch) = &app.launch {
-            if expand_path(&launch.program) != plan.destination
+            // A launch aimed at a companion (the GUI beside its CLI) is deliberate, not a rename.
+            let program = expand_path(&launch.program);
+            if program != plan.destination
+                && !plan.companions.iter().any(|c| c.destination == program)
                 && app
                     .installed_paths
                     .iter()
@@ -494,7 +676,20 @@ impl Plan {
             }
         }
         if let Some(member) = &self.member {
-            summary.push_str(&format!("\n\nExtract ({})\n{member}\nOnly this regular file is installed; other archive contents are ignored.", self.recipe.installer));
+            if self.companions.is_empty() {
+                summary.push_str(&format!("\n\nExtract ({})\n{member}\nOnly this regular file is installed; other archive contents are ignored.", self.recipe.installer));
+            } else {
+                summary.push_str(&format!("\n\nExtract ({})\n{member} (primary, launch target)", self.recipe.installer));
+                for companion in &self.companions {
+                    summary.push_str(&format!(
+                        "\n{} → {}{}",
+                        companion.member,
+                        companion.destination.display(),
+                        if companion.previous_hash.is_some() && !self.up_to_date { " (replace)" } else { "" }
+                    ));
+                }
+                summary.push_str("\nOnly these regular files are installed; each is ELF-checked and hashed. Other archive contents are ignored.");
+            }
         }
         if let Some(old) = &self.renamed_from {
             summary.push_str(&format!("\n\nSave the clean destination for future updates.\nPrevious filename retained: {old}\nA direct launch recipe targeting that filename will follow the new path."));
@@ -702,13 +897,26 @@ pub(crate) fn apply_in(
         });
         let hash = verify_installable(&binary, plan)?;
         let parent = plan.destination.parent().unwrap();
-        let mut prepared = tempfile::NamedTempFile::new_in(parent)
-            .context("Cannot prepare executable beside destination")?;
-        std::io::copy(&mut fs::File::open(&binary)?, prepared.as_file_mut())?;
-        prepared
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o755))?;
-        prepared.as_file().sync_all()?;
+        let prepare = |source: &Path| -> Result<tempfile::NamedTempFile> {
+            let mut prepared = tempfile::NamedTempFile::new_in(parent)
+                .context("Cannot prepare executable beside destination")?;
+            std::io::copy(&mut fs::File::open(source)?, prepared.as_file_mut())?;
+            prepared
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o755))?;
+            prepared.as_file().sync_all()?;
+            Ok(prepared)
+        };
+        let prepared = prepare(&binary)?;
+        let mut companions: Vec<(&Companion, tempfile::NamedTempFile, String)> = Vec::new();
+        for (number, companion) in plan.companions.iter().enumerate() {
+            progress(&format!("Extracting companion {}…", companion.member));
+            let extracted = staging.path().join(format!("companion-{number}"));
+            crate::archive::extract(&artifact, &plan.recipe.installer, &companion.member, &extracted)?;
+            let companion_hash = verify_binary(&extracted, plan)
+                .with_context(|| format!("Companion {}", companion.member))?;
+            companions.push((companion, prepare(&extracted)?, companion_hash));
+        }
         // Serialize concurrent Track installs and refuse stale plans before mutation.
         let _lock = ledger.write_lock()?;
         ensure!(
@@ -719,36 +927,72 @@ pub(crate) fn apply_in(
             installed_hash(plan)? == plan.previous_hash,
             "Installed file changed during download; check again"
         );
+        for (companion, _, _) in &companions {
+            ensure!(
+                current_hash(&companion.destination)? == companion.previous_hash,
+                "Companion {} changed during download; check again",
+                companion.destination.display()
+            );
+        }
         // A temporary copy exists only through receipt commit, never a rollback pile.
-        let backup = if plan.previous_hash.is_some() {
+        let backup_of = |target: &Path, previous: &Option<String>| -> Result<Option<tempfile::NamedTempFile>> {
+            if previous.is_none() {
+                return Ok(None);
+            }
             let backup = tempfile::NamedTempFile::new_in(parent)?;
-            fs::copy(&plan.destination, backup.path())?;
+            fs::copy(target, backup.path())?;
             backup.as_file().sync_all()?;
-            Some(backup)
-        } else {
-            None
+            Ok(Some(backup))
         };
-        let receipt = receipt_document(ledger, plan, &hash, &asset_hash)?;
-        progress("Replacing executable and saving receipt…");
-        prepared
-            .persist(&plan.destination)
-            .context("Cannot replace executable")?;
-        if let Err(error) = ledger.save_locked(receipt) {
-            match backup {
-                Some(backup) => {
-                    if let Err(rollback) = backup.persist(&plan.destination) {
-                        let rollback_error = rollback.error.to_string();
-                        let saved = rollback.file.into_temp_path().keep()?;
-                        bail!(
-                            "Receipt failed: {error:#}; rollback failed: {rollback_error}. Previous executable retained at {}",
-                            saved.display()
-                        );
+        let mut pending = vec![(plan.destination.clone(), prepared, backup_of(&plan.destination, &plan.previous_hash)?)];
+        let mut companion_hashes = Vec::new();
+        for (companion, file, companion_hash) in companions {
+            pending.push((companion.destination.clone(), file, backup_of(&companion.destination, &companion.previous_hash)?));
+            companion_hashes.push((companion.destination.clone(), companion_hash));
+        }
+        let receipt = receipt_document(ledger, plan, &hash, &asset_hash, &companion_hashes)?;
+        progress(if plan.companions.is_empty() {
+            "Replacing executable and saving receipt…"
+        } else {
+            "Replacing executables and saving receipt…"
+        });
+        // Persist every file, then the receipt; any failure restores what was replaced.
+        let mut placed = Vec::new();
+        let mut failure = None;
+        for (target, file, backup) in pending {
+            match file.persist(&target) {
+                Ok(_) => placed.push((target, backup)),
+                Err(error) => {
+                    failure = Some(anyhow::Error::from(error.error).context(format!("Cannot replace executable {}", target.display())));
+                    break;
+                }
+            }
+        }
+        let failure = match failure {
+            Some(error) => Some(error),
+            None => ledger.save_locked(receipt).err().map(|error| error.context("Receipt could not be saved")),
+        };
+        if let Some(error) = failure {
+            let mut retained = Vec::new();
+            for (target, backup) in placed.into_iter().rev() {
+                match backup {
+                    Some(backup) => {
+                        if let Err(rollback) = backup.persist(&target) {
+                            let saved = rollback.file.into_temp_path().keep()?;
+                            retained.push(format!("{} (previous retained at {})", target.display(), saved.display()));
+                        }
+                    }
+                    None => {
+                        if fs::remove_file(&target).is_err() {
+                            retained.push(format!("{} (new file could not be removed)", target.display()));
+                        }
                     }
                 }
-                None => fs::remove_file(&plan.destination)
-                    .context("Receipt failed and new executable could not be removed")?,
             }
-            bail!("Receipt could not be saved; executable restored: {error:#}");
+            if !retained.is_empty() {
+                bail!("{error:#}; rollback failed for {}", retained.join(", "));
+            }
+            bail!("{error:#}; executable restored");
         }
         progress("Installed; receipt saved.");
         Ok(())
@@ -828,7 +1072,7 @@ fn apply_appdir_in(
             return Err(error).context("Cannot install prepared AppDir");
         }
 
-        let receipt = receipt_document(ledger, plan, &tree_hash, &asset_hash)?;
+        let receipt = receipt_document(ledger, plan, &tree_hash, &asset_hash, &[])?;
         progress("Replacing AppDir tree and saving receipt…");
         if let Err(error) = ledger.save_locked(receipt) {
             let rejected = tree_staging.path().join("rejected");
@@ -862,6 +1106,7 @@ fn receipt_document(
     plan: &Plan,
     hash: &str,
     asset_hash: &str,
+    companions: &[(PathBuf, String)],
 ) -> Result<toml_edit::DocumentMut> {
     let mut doc = ledger.document();
     let app = doc["apps"]
@@ -912,24 +1157,33 @@ fn receipt_document(
     } else {
         provenance["sha256"] = value(hash);
     }
+    if !companions.is_empty() {
+        provenance["companions"] = value(plan.companions.iter().map(|c| c.member.as_str()).collect::<Array>());
+        let mut hashes = toml_edit::InlineTable::new();
+        for (path, companion_hash) in companions {
+            hashes.insert(&*path.to_string_lossy(), companion_hash.as_str().into());
+        }
+        provenance["companion_sha256"] = value(hashes);
+    }
     provenance["installed_at_unix"] = value(timestamp());
     let mut paths = Array::new();
     paths.push(plan.destination.to_string_lossy().as_ref());
+    for (path, _) in companions {
+        paths.push(path.to_string_lossy().as_ref());
+    }
     provenance["installed_paths"] = value(paths);
     app["provenance"] = Item::Table(provenance);
     app["version"] = value(&plan.release);
     app["installed"] = value(true);
-    let mut paths: Array = ledger.apps[plan.index]
-        .installed_paths
-        .iter()
-        .map(|s| s.as_str())
-        .collect();
-    if !ledger.apps[plan.index]
-        .installed_paths
-        .iter()
-        .any(|p| expand_path(p) == plan.destination)
-    {
+    let recorded = &ledger.apps[plan.index].installed_paths;
+    let mut paths: Array = recorded.iter().map(|s| s.as_str()).collect();
+    if !recorded.iter().any(|p| expand_path(p) == plan.destination) {
         paths.push(plan.recipe.destination.as_str());
+    }
+    for (path, _) in companions {
+        if !recorded.iter().any(|p| expand_path(p) == *path) {
+            paths.push(path.to_string_lossy().as_ref());
+        }
     }
     app["installed_paths"] = value(paths);
     if let Some(old) = &plan.renamed_from {
@@ -1290,6 +1544,76 @@ arch = "{arch}"
             0o751
         );
         assert_eq!(fs::read_to_string(&ledger_path)?, external);
+        Ok(())
+    }
+
+    #[test]
+    fn member_pattern_templates_versioned_directories_only() {
+        for (member, tag, expected) in [
+            ("kantor-0.30.0-x86_64-linux/bin/kantor", "v0.30.0", "kantor-{version}-x86_64-linux/bin/kantor"),
+            ("feathercode-0.0.8/feathercode", "v0.0.8", "feathercode-{version}/feathercode"),
+            ("excise-x86_64-unknown-linux-gnu-v1.3.0/excise", "v1.3.0", "excise-x86_64-unknown-linux-gnu-{tag}/excise"),
+            ("rustext-v0.2.0-x86_64-unknown-linux-gnu/rustext", "v0.2.0", "rustext-{tag}-x86_64-unknown-linux-gnu/rustext"),
+            ("thinkterm-server-0.4.8-linux-x86_64-glibc2.31/bin/x", "v0.4.8", "thinkterm-server-{version}-linux-x86_64-glibc2.31/bin/x"),
+            ("OxideTerm_2.3.1_linux_x64_portable/oxideterm-native", "v2.3.1", "OxideTerm_{version}_linux_x64_portable/oxideterm-native"),
+            ("tool-1.2.0", "v1.2.0", "tool-1.2.0"),
+            ("tool2-1.2/tool2", "v2", "tool2-1.2/tool2"),
+        ] {
+            let template = member_pattern(member, tag);
+            assert_eq!(template, expected, "{member}");
+            assert_eq!(substitute(&template, tag), member);
+        }
+    }
+
+    #[test]
+    fn receipt_failure_restores_primary_and_companions_together() -> Result<()> {
+        let mut f = fixture()?;
+        let mut gui = f.binary.clone();
+        gui[63] = 7;
+        let tar = crate::archive::tests::tar_bytes(&[
+            ("usr/bin/tool", tar::EntryType::Regular, &f.binary),
+            ("usr/bin/tool-gui", tar::EntryType::Regular, &gui),
+        ])?;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&tar)?;
+        let deb = crate::archive::tests::deb_bytes("data.tar.gz", &gz.finish()?);
+        let mut doc = f.ledger.document();
+        doc["apps"][0]["recipe"]["installer"] = value("deb");
+        doc["apps"][0]["recipe"]["asset"] = value("tool.deb");
+        doc["apps"][0]["recipe"]["member"] = value("usr/bin/tool");
+        doc["apps"][0]["recipe"]["companions"] = value(Array::from_iter(["usr/bin/tool-gui"]));
+        fs::write(&f.ledger.path, doc.to_string())?;
+        f.ledger = Ledger::open(&f.ledger.path)?;
+        let companion = f.dir.path().join("tool-gui");
+        fs::write(&companion, b"older gui")?;
+        let asset = Asset { name: "tool.deb".into(), size: deb.len() as u64, digest: None, ..f.plan.asset.clone() };
+        let plan = make_plan(&f.ledger.apps[0], 0, Release { tag_name: "v2".into(), is_prerelease: false, assets: vec![asset] })?;
+        assert!(plan.companions[0].previous_hash.is_some());
+        assert!(plan.summary().contains("(replace)"));
+        let ledger_path = f.ledger.path.clone();
+        let external = format!("{}\n# concurrent edit\n", fs::read_to_string(&ledger_path)?);
+        let result = apply_in(
+            &mut f.ledger,
+            &plan,
+            &f.dir.path().join("downloads"),
+            &|phase| {
+                if phase.starts_with("Replacing") {
+                    fs::write(&ledger_path, &external).unwrap();
+                }
+            },
+            |_, path| {
+                fs::write(path, &deb)?;
+                Ok(())
+            },
+        );
+        assert!(format!("{:#}", result.unwrap_err()).contains("executable restored"));
+        assert_eq!(fs::read(&plan.destination)?, b"known working executable");
+        assert_eq!(fs::read(&companion)?, b"older gui");
+        assert_eq!(fs::read_to_string(&ledger_path)?, external);
+        // A companion may not shadow the primary's filename.
+        let mut clash = f.ledger.apps[0].recipe.clone().unwrap();
+        clash.companions = vec!["other/tool".into()];
+        assert!(validate_recipe(&clash).is_err());
         Ok(())
     }
 

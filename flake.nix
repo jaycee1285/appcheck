@@ -35,6 +35,14 @@
               rust-analyzer
               clippy
               pkg-config
+              # Launch check stage (`apptrack launch-all`): screenshot, window
+              # list, sandbox, private session bus. labwc comes from the system.
+              grim
+              lswt
+              bubblewrap
+              dbus
+              # FHS retry context, unfree-free: provides `steam-run`.
+              steam-run-free
             ];
           };
         });

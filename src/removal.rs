@@ -26,6 +26,8 @@ struct DirectPlan {
     path: PathBuf,
     sha256: String,
     installer: String,
+    /// (recorded path, expanded path, receipt SHA-256) for each companion executable.
+    companions: Vec<(String, PathBuf, String)>,
 }
 
 enum Plan {
@@ -44,15 +46,20 @@ impl Plan {
             Self::Bun(plan) => plan.summary(),
             Self::Nix(plan) => plan.summary(),
             Self::Direct(plan) => format!(
-                "Remove managed {}?\n\n{}\n{}\nSHA-256 {}…\n\nThe archive decision and reason are already saved. Keeping it is the default.",
+                "Remove managed {}?\n\n{}\n{}\nSHA-256 {}…{}\n\nThe archive decision and reason are already saved. Keeping it is the default.",
                 match plan.installer.as_str() {
                     "appimage" => "AppImage",
                     "appimage-appdir" => "AppDir tree",
+                    _ if !plan.companions.is_empty() => "executables",
                     _ => "executable",
                 },
                 plan.name,
                 plan.path.display(),
                 &plan.sha256[..12],
+                plan.companions
+                    .iter()
+                    .map(|(_, path, hash)| format!("\n{}\nSHA-256 {}…", path.display(), &hash[..12]))
+                    .collect::<String>(),
             ),
         }
     }
@@ -101,8 +108,27 @@ fn direct_plan(ledger: &Ledger, index: usize) -> Result<Option<DirectPlan>> {
         return Ok(None);
     }
     ensure!(app.installed == Some(true), "Managed executable receipt does not say the application is installed");
-    ensure!(app.provenance.installed_paths.len() == 1, "Managed forge provenance must authorize exactly one installed path");
+    ensure!(
+        app.provenance.installed_paths.len() == 1 + app.provenance.companion_sha256.len(),
+        "Managed forge provenance must authorize exactly one primary path plus one path per hashed companion"
+    );
     let raw_path = &app.provenance.installed_paths[0];
+    let mut companions = Vec::new();
+    for raw in &app.provenance.installed_paths[1..] {
+        let expected = app.provenance.companion_sha256.get(raw)
+            .with_context(|| format!("Companion {raw} has no receipt SHA-256"))?;
+        let companion = expand_path(raw);
+        ensure!(companion.is_absolute(), "Managed companion path is not absolute");
+        ensure!(
+            app.installed_paths.iter().any(|recorded| expand_path(recorded) == companion),
+            "Managed companion {raw} is not present in the application's recorded installed paths"
+        );
+        let metadata = fs::symlink_metadata(&companion)
+            .with_context(|| format!("Managed companion is missing: {}", companion.display()))?;
+        ensure!(metadata.file_type().is_file(), "Refusing to remove a symlink or non-file: {}", companion.display());
+        ensure!(sha256(&companion)? == *expected, "Managed companion {} changed since the AppTrack receipt; refusing removal", companion.display());
+        companions.push((raw.clone(), companion, expected.clone()));
+    }
     let path = expand_path(raw_path);
     ensure!(path.is_absolute(), "Managed executable path is not absolute");
     ensure!(
@@ -150,6 +176,7 @@ fn direct_plan(ledger: &Ledger, index: usize) -> Result<Option<DirectPlan>> {
             old_version: app.version.clone(),
             up_to_date: true,
             renamed_from: None,
+            companions: vec![],
         };
         update::verify_appimage(&path, &check_plan)?;
     } else if installer == "appimage-appdir" {
@@ -166,6 +193,7 @@ fn direct_plan(ledger: &Ledger, index: usize) -> Result<Option<DirectPlan>> {
         path,
         sha256: expected.into(),
         installer,
+        companions,
     }))
 }
 
@@ -265,7 +293,10 @@ fn removal_receipt_document(ledger: &Ledger, plan: &DirectPlan) -> Result<toml_e
     let remaining: Vec<_> = ledger.apps[plan.index]
         .installed_paths
         .iter()
-        .filter(|recorded| expand_path(recorded) != plan.path)
+        .filter(|recorded| {
+            let recorded = expand_path(recorded);
+            recorded != plan.path && !plan.companions.iter().any(|(_, path, _)| *path == recorded)
+        })
         .cloned()
         .collect();
     let another_artifact_exists = remaining
@@ -317,22 +348,43 @@ fn remove_direct(
         .prefix(".apptrack-remove-")
         .tempdir_in(parent)
         .context("Cannot create recoverable removal staging beside the executable")?;
-    let staged = staging.path().join(
-        plan.path
-            .file_name()
-            .context("Managed executable has no file name")?,
-    );
-    progress("Staging the exact managed executable for removal…");
-    fs::rename(&plan.path, &staged)?;
+    for (_, companion, expected) in &plan.companions {
+        ensure!(sha256(companion)? == *expected, "Managed companion {} changed before removal", companion.display());
+    }
+    // Stage every managed file in one directory; a failure renames all of them back.
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let targets = std::iter::once(&plan.path).chain(plan.companions.iter().map(|(_, path, _)| path));
+    progress(if plan.companions.is_empty() {
+        "Staging the exact managed executable for removal…"
+    } else {
+        "Staging the exact managed executables for removal…"
+    });
     let saved = (|| -> Result<()> {
-        ensure!(!plan.path.exists(), "Managed executable still exists after staging");
+        for (number, target) in targets.enumerate() {
+            let name = target.file_name().context("Managed executable has no file name")?;
+            let holder = staging.path().join(number.to_string());
+            fs::create_dir(&holder)?;
+            let destination = holder.join(name);
+            fs::rename(target, &destination)?;
+            staged.push((target.clone(), destination));
+            ensure!(!target.exists(), "Managed executable still exists after staging");
+        }
         progress("Saving the removal receipt…");
         ledger.save_locked(removal_receipt_document(ledger, plan)?)?;
         Ok(())
     })();
     if let Err(error) = saved {
-        if let Err(rollback) = fs::rename(&staged, &plan.path) {
-            return Err(error.context(format!("Removal receipt failed and executable rollback also failed: {rollback}")));
+        let failed: Vec<_> = staged
+            .iter()
+            .filter_map(|(original, held)| fs::rename(held, original).err().map(|e| format!("{}: {e}", original.display())))
+            .collect();
+        if !failed.is_empty() {
+            let retained = staging.keep();
+            return Err(error.context(format!(
+                "Removal receipt failed and executable rollback also failed ({}); staged files retained at {}",
+                failed.join(", "),
+                retained.display()
+            )));
         }
         return Err(error.context("Removal receipt failed; executable restored"));
     }
@@ -480,6 +532,97 @@ installed_paths = [{target:?}]
         let record = reopened.record(0);
         assert!(record.contains("action = \"remove\""));
         assert!(record.contains(&hash));
+        Ok(())
+    }
+
+    /// hatchzip's shape: one .deb, CLI as primary, GUI as companion.
+    #[test]
+    fn deb_companions_install_recheck_and_remove_together() -> Result<()> {
+        use sha2::Digest as _;
+        use std::{io::Write as _, os::unix::fs::PermissionsExt as _};
+        let dir = tempfile::tempdir()?;
+        let bin = dir.path().join("bin");
+        fs::create_dir(&bin)?;
+        let (cli, gui) = (crate::archive::tests::elf_x86_64(1), crate::archive::tests::elf_x86_64(2));
+        let tar = crate::archive::tests::tar_bytes(&[
+            ("./usr/bin/tool", tar::EntryType::Regular, &cli),
+            ("./usr/bin/tool-gui", tar::EntryType::Regular, &gui),
+        ])?;
+        let mut xz = xz2::write::XzEncoder::new(Vec::new(), 1);
+        xz.write_all(&tar)?;
+        let deb = crate::archive::tests::deb_bytes("data.tar.xz", &xz.finish()?);
+        let path = dir.path().join("ledger.toml");
+        let target = bin.join("tool");
+        fs::write(
+            &path,
+            format!(r#"schema_version = 1
+[[apps]]
+identity = "https://github.com/example/tool"
+name = "tool"
+category = "Tools"
+disposition = "considering"
+[apps.recipe]
+source = "github"
+repo = "example/tool"
+asset = "tool_amd64.deb"
+installer = "deb"
+destination = {target:?}
+os = "linux"
+arch = "x86_64"
+member = "usr/bin/tool"
+companions = ["usr/bin/tool-gui"]
+"#,
+                target = target.to_string_lossy(),
+            ),
+        )?;
+        if std::env::consts::ARCH != "x86_64" {
+            return Ok(());
+        }
+        let mut ledger = Ledger::open(&path)?;
+        let release = || update::Release {
+            tag_name: "v1".into(),
+            is_prerelease: false,
+            assets: vec![update::Asset {
+                name: "tool_amd64.deb".into(),
+                api_url: "https://api.github.com/repos/example/tool/releases/assets/9".into(),
+                size: deb.len() as u64,
+                digest: Some(format!("sha256:{:x}", sha2::Sha256::digest(&deb))),
+            }],
+        };
+        let plan = update::make_plan(&ledger.apps[0], 0, release())?;
+        assert_eq!(plan.companions.len(), 1);
+        assert!(plan.summary().contains("tool-gui"));
+        update::apply_in(&mut ledger, &plan, &dir.path().join("downloads"), &|_| {}, |_, p| {
+            fs::write(p, &deb)?;
+            Ok(())
+        })?;
+        let companion = bin.join("tool-gui");
+        assert_eq!(fs::read(&target)?, cli);
+        assert_eq!(fs::read(&companion)?, gui);
+        assert_eq!(fs::metadata(&companion)?.permissions().mode() & 0o777, 0o755);
+        let app = &ledger.apps[0];
+        assert_eq!(app.provenance.companions, ["usr/bin/tool-gui"]);
+        assert_eq!(app.provenance.installed_paths.len(), 2);
+        assert_eq!(app.installed_paths.len(), 2);
+        assert!(update::make_plan(app, 0, release())?.up_to_date);
+        // Launching the companion (GUI) is deliberate; it must not read as a rename.
+        let mut gui_launch = app.clone();
+        gui_launch.launch = Some(crate::ledger::Launch { program: companion.to_string_lossy().into(), args: vec![], gui: true });
+        let replan = update::make_plan(&gui_launch, 0, release())?;
+        assert!(replan.up_to_date && replan.renamed_from.is_none());
+
+        // A changed companion is drift: not current, and no removal authority.
+        fs::write(&companion, b"edited by hand")?;
+        assert!(!update::make_plan(&ledger.apps[0], 0, release())?.up_to_date);
+        assert!(direct_plan(&ledger, 0).is_err());
+        fs::write(&companion, &gui)?;
+
+        let result = archive(&mut ledger, 0, "trial over", &Choice(1))?;
+        assert!(result.contains("installation removed"), "{result}");
+        assert!(!target.exists() && !companion.exists());
+        let reopened = Ledger::open(&path)?;
+        assert_eq!(reopened.apps[0].installed, Some(false));
+        assert!(reopened.apps[0].installed_paths.is_empty());
         Ok(())
     }
 

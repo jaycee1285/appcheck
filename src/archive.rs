@@ -48,11 +48,46 @@ fn tar_binaries(reader: impl Read, arch: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// A Debian package is an `ar` container whose `data.tar.*` member holds the
+/// installed tree. Read only that member in place; maintainer scripts never run.
+fn deb_data(mut file: fs::File) -> Result<Box<dyn Read>> {
+    let mut magic = [0; 8];
+    file.read_exact(&mut magic).context("Debian package is truncated")?;
+    ensure!(&magic == b"!<arch>\n", "Not a Debian package (ar magic missing)");
+    loop {
+        let mut header = [0; 60];
+        match file.read_exact(&mut header) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                bail!("Debian package has no data.tar.gz or data.tar.xz member")
+            }
+            Err(error) => return Err(error.into()),
+        }
+        ensure!(&header[58..60] == b"`\n", "Debian package has a damaged ar header");
+        let name = std::str::from_utf8(&header[..16])?.trim_end().trim_end_matches('/');
+        let size: u64 = std::str::from_utf8(&header[48..58])?
+            .trim()
+            .parse()
+            .context("Debian package has an invalid ar member size")?;
+        match name {
+            "data.tar.gz" => return Ok(Box::new(flate2::read::GzDecoder::new(file.take(size)))),
+            "data.tar.xz" => return Ok(Box::new(xz2::read::XzDecoder::new(file.take(size)))),
+            "data.tar.zst" | "data.tar.bz2" | "data.tar.lzma" | "data.tar" => {
+                bail!("Debian package uses {name}; only data.tar.gz and data.tar.xz are supported")
+            }
+            _ => {
+                file.seek(SeekFrom::Current((size + size % 2) as i64))?;
+            }
+        }
+    }
+}
+
 pub(crate) fn binaries(artifact: &Path, installer: &str, arch: &str) -> Result<Vec<String>> {
     let file = fs::File::open(artifact)?;
     match installer {
         "tar.gz" => tar_binaries(flate2::read::GzDecoder::new(file), arch),
         "tar.xz" => tar_binaries(xz2::read::XzDecoder::new(file), arch),
+        "deb" => tar_binaries(deb_data(file)?, arch),
         "zip" => {
             let mut archive = zip::ZipArchive::new(file)?;
             unique_zip_entries(artifact, archive.central_directory_start(), archive.len())?;
@@ -167,6 +202,7 @@ pub fn extract(artifact: &Path, installer: &str, member: &str, target: &Path) ->
     match installer {
         "tar.gz" => extract_tar(flate2::read::GzDecoder::new(file), member, target),
         "tar.xz" => extract_tar(xz2::read::XzDecoder::new(file), member, target),
+        "deb" => extract_tar(deb_data(file)?, member, target),
         "zip" => {
             let mut archive = zip::ZipArchive::new(file).context("Cannot read ZIP archive")?;
             unique_zip_entries(artifact, archive.central_directory_start(), archive.len())?;
@@ -247,6 +283,54 @@ pub(crate) mod tests {
         }
         assert!(!dir.path().join("bin").exists());
         assert!(!dir.path().join("README").exists());
+        Ok(())
+    }
+
+    pub(crate) fn elf_x86_64(tag: u8) -> Vec<u8> {
+        let mut binary = vec![tag; 128];
+        binary[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        binary[16..18].copy_from_slice(&2u16.to_le_bytes());
+        binary[18..20].copy_from_slice(&62u16.to_le_bytes());
+        binary
+    }
+
+    /// `ar` container shaped like dpkg-deb output: odd-sized members are padded.
+    pub(crate) fn deb_bytes(data_name: &str, data: &[u8]) -> Vec<u8> {
+        let mut out = b"!<arch>\n".to_vec();
+        for (name, body) in [("debian-binary", b"2.0\n".as_slice()), ("control.tar.gz", b"odd"), (data_name, data)] {
+            out.extend(format!("{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n", 0, 0, 0, 100644, body.len()).as_bytes());
+            out.extend(body);
+            if body.len() % 2 == 1 {
+                out.push(b'\n');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn deb_data_tree_lists_every_executable_and_extracts_one() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (cli, gui) = (elf_x86_64(1), elf_x86_64(2));
+        let tar = tar_bytes(&[
+            ("./usr/bin/tool", tar::EntryType::Regular, &cli),
+            ("./usr/bin/tool-gui", tar::EntryType::Regular, &gui),
+            ("./usr/bin/t", tar::EntryType::Symlink, b""),
+            ("./usr/share/man/tool.1", tar::EntryType::Regular, &[b'x'; 80]),
+        ])?;
+        let mut xz = xz2::write::XzEncoder::new(Vec::new(), 1);
+        xz.write_all(&tar)?;
+        let artifact = dir.path().join("tool_amd64.deb");
+        fs::write(&artifact, deb_bytes("data.tar.xz", &xz.finish()?))?;
+        assert_eq!(binaries(&artifact, "deb", "x86_64")?, ["usr/bin/tool", "usr/bin/tool-gui"]);
+        let target = dir.path().join("gui");
+        extract(&artifact, "deb", "usr/bin/tool-gui", &target)?;
+        assert_eq!(fs::read(target)?, gui);
+        assert!(extract(&artifact, "deb", "usr/bin/t", &dir.path().join("link")).is_err());
+
+        fs::write(&artifact, deb_bytes("data.tar.zst", b"zstd"))?;
+        assert!(binaries(&artifact, "deb", "x86_64").unwrap_err().to_string().contains("data.tar.zst"));
+        fs::write(&artifact, b"not an ar archive")?;
+        assert!(binaries(&artifact, "deb", "x86_64").is_err());
         Ok(())
     }
 

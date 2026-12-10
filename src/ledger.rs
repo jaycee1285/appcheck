@@ -151,6 +151,11 @@ pub struct Provenance {
     pub asset_sha256: Option<String>,
     pub asset: Option<String>,
     pub member: Option<String>,
+    #[serde(default)]
+    pub companions: Vec<String>,
+    /// Installed companion path → SHA-256; removal authority for each.
+    #[serde(default)]
+    pub companion_sha256: BTreeMap<String, String>,
     pub appimage_type: Option<u8>,
     pub appdir_sha256: Option<String>,
     #[serde(default)]

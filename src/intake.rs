@@ -99,8 +99,11 @@ fn installer(name: &str) -> Option<&'static str> {
         Some("zip")
     } else if name.ends_with(".AppImage") {
         Some("appimage")
+    } else if name.ends_with(".deb") {
+        // Read as an archive: data.tar.* only, maintainer scripts never run.
+        // Upstreams often ship their GUI only here and in the AppImage.
+        Some("deb")
     } else if name.ends_with(".exe")
-        || name.ends_with(".deb")
         || name.ends_with(".rpm")
         || name.ends_with(".whl")
         || name.ends_with(".apk")
@@ -150,6 +153,58 @@ fn matches_machine(name: &str) -> bool {
         && (name.contains("linux")
             || name.ends_with(".appimage")
             || (name.contains("amd64") && (name.ends_with(".tar.gz") || name.ends_with(".tar.xz"))))
+}
+
+/// Offer the archive's other executables (a GUI beside its CLI) for install
+/// beside the primary. `None` means the dialog was cancelled.
+fn choose_companions(
+    dialog: &dyn crate::dialog::Dialog,
+    members: &[String],
+    primary: usize,
+    bin_dir: &str,
+) -> Result<Option<Vec<String>>> {
+    let primary_name = members[primary].rsplit('/').next().unwrap_or_default();
+    let others: Vec<&String> = members
+        .iter()
+        .enumerate()
+        .filter(|(i, m)| *i != primary && m.rsplit('/').next() != Some(primary_name))
+        .map(|(_, m)| m)
+        .collect();
+    if others.is_empty() {
+        return Ok(Some(vec![]));
+    }
+    let names: Vec<_> = others.iter().map(|m| m.rsplit('/').next().unwrap_or(m)).collect();
+    let Some(choice) = dialog.choose(
+        &format!("Other executables in this archive: {}", names.join(", ")),
+        &[
+            "Primary only".into(),
+            format!("Also install all {} into {bin_dir}", others.len()),
+            "Choose each".into(),
+        ],
+        Some(0),
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut chosen: Vec<String> = Vec::new();
+    for (member, name) in others.iter().zip(&names) {
+        // Two members sharing one filename cannot both land in one directory.
+        if chosen.iter().any(|c| c.rsplit('/').next() == Some(name)) {
+            continue;
+        }
+        let take = match choice {
+            0 => false,
+            1 => true,
+            _ => match dialog.choose(&format!("Also install {member} as {bin_dir}/{name}?"), &["No".into(), "Yes".into()], Some(0))? {
+                Some(answer) => answer == 1,
+                None => return Ok(None),
+            },
+        };
+        if take {
+            chosen.push((*member).clone());
+        }
+    }
+    Ok(Some(chosen))
 }
 
 fn asset_pattern(name: &str, tag: &str) -> String {
@@ -530,7 +585,7 @@ fn interactive_with_release(
                 recipe.os,
                 recipe.arch
             );
-            say!(dialog, "\nExecutable members (only one will be installed):");
+            say!(dialog, "\nExecutable members (choose the primary, the launch target):");
             let Some(member) = dialog.choose(
                 "Executable number",
                 &members,
@@ -539,7 +594,12 @@ fn interactive_with_release(
             else {
                 return cancel();
             };
-            recipe.member = Some(members[member].clone());
+            // Template versioned directories so the next release still finds the member.
+            recipe.member = Some(update::member_pattern(&members[member], &release.tag_name));
+            let Some(companions) = choose_companions(dialog, &members, member, &bin_dir)? else {
+                return cancel();
+            };
+            recipe.companions = companions.iter().map(|c| update::member_pattern(c, &release.tag_name)).collect();
             update::clean_filename(
                 Path::new(&members[member])
                     .file_name()
@@ -559,25 +619,37 @@ fn interactive_with_release(
                 say!(dialog, "Use one filename, not a path or shell command.");
                 continue;
             }
+            if recipe.companions.iter().any(|c| c.rsplit('/').next() == Some(command.as_str())) {
+                say!(dialog, "A companion executable already installs as {command}. Choose another command name.");
+                continue;
+            }
             recipe.destination = format!("{bin_dir}/{command}");
+            let owner_of = |candidate: &Path| {
+                ledger.apps.iter().find(|other| {
+                    normalize_identity(&other.identity) != normalize_identity(&app.identity)
+                        && (other.installed_paths.iter().any(|p| expand_path(p) == candidate)
+                            || other.recipe.as_ref().is_some_and(|r| {
+                                expand_path(&r.destination) == candidate
+                                    || r.companions.iter().any(|c| {
+                                        expand_path(&r.destination).with_file_name(c.rsplit('/').next().unwrap_or(c)) == candidate
+                                    })
+                            }))
+                })
+            };
             let candidate = expand_path(&recipe.destination);
-            if let Some(owner) = ledger.apps.iter().find(|other| {
-                normalize_identity(&other.identity) != normalize_identity(&app.identity)
-                    && (other
-                        .installed_paths
-                        .iter()
-                        .any(|p| expand_path(p) == candidate)
-                        || other
-                            .recipe
-                            .as_ref()
-                            .is_some_and(|r| expand_path(&r.destination) == candidate))
-            }) {
+            if let Some(owner) = owner_of(&candidate) {
                 say!(
                     dialog,
                     "That path is recorded for {}. Choose another command name.",
                     owner.name
                 );
                 continue;
+            }
+            if let Some((path, owner)) = recipe.companions.iter().find_map(|c| {
+                let path = candidate.with_file_name(c.rsplit('/').next().unwrap_or(c));
+                owner_of(&path).map(|owner| (path, owner))
+            }) {
+                anyhow::bail!("Companion path {} is recorded for {}; resolve that record before installing both", path.display(), owner.name);
             }
             break command;
         };
@@ -597,29 +669,49 @@ fn interactive_with_release(
                 args: vec![recipe.destination.clone()],
                 gui,
             }
-        } else if let Some(old) = &app.launch {
-            ensure!(
-                expand_path(&old.program) == expand_path(&recipe.destination)
-                    || app
-                        .installed_paths
-                        .iter()
-                        .any(|p| expand_path(p) == expand_path(&old.program)),
-                "Existing launch is a custom wrapper; configure its migration explicitly in TOML"
-            );
-            Launch {
-                program: recipe.destination.clone(),
-                ..old.clone()
-            }
         } else {
-            let Some(mode) =
-                dialog.choose("Launch mode", &["Terminal".into(), "GUI".into()], Some(0))?
-            else {
-                return cancel();
+            // With companions, the launch target may be any installed executable:
+            // hatchzip's primary is its CLI, but `o` should open hatchzip-gui.
+            let targets: Vec<String> = std::iter::once(recipe.destination.clone())
+                .chain(recipe.companions.iter().map(|c| format!("{bin_dir}/{}", c.rsplit('/').next().unwrap_or(c))))
+                .collect();
+            let program = if targets.len() == 1 {
+                targets[0].clone()
+            } else {
+                let names: Vec<String> = targets.iter().map(|t| t.rsplit('/').next().unwrap_or(t).to_string()).collect();
+                let current = app.launch.as_ref().and_then(|old| targets.iter().position(|t| expand_path(t) == expand_path(&old.program)));
+                let default = current.or_else(|| names.iter().position(|n| n.contains("gui"))).unwrap_or(0);
+                let Some(choice) = dialog.choose("Launch target (what o runs)", &names, Some(default))? else {
+                    return cancel();
+                };
+                targets[choice].clone()
             };
-            Launch {
-                program: recipe.destination.clone(),
-                args: vec![],
-                gui: mode == 1,
+            if let Some(old) = &app.launch {
+                ensure!(
+                    targets.iter().any(|t| expand_path(t) == expand_path(&old.program))
+                        || app
+                            .installed_paths
+                            .iter()
+                            .any(|p| expand_path(p) == expand_path(&old.program)),
+                    "Existing launch is a custom wrapper; configure its migration explicitly in TOML"
+                );
+            }
+            let keep = app.launch.as_ref().filter(|old| {
+                targets.len() == 1 || expand_path(&old.program) == expand_path(&program)
+            });
+            if let Some(old) = keep {
+                Launch { program, ..old.clone() }
+            } else {
+                let looks_gui = program.rsplit('/').next().is_some_and(|n| n.contains("gui"));
+                let Some(mode) = dialog.choose(
+                    "Launch mode",
+                    &["Terminal".into(), "GUI".into()],
+                    Some(usize::from(looks_gui)),
+                )?
+                else {
+                    return cancel();
+                };
+                Launch { program, args: vec![], gui: mode == 1 }
             }
         };
         app.recipe = Some(recipe.clone());
@@ -630,7 +722,7 @@ fn interactive_with_release(
             artifact.clone()
         } else {
             let binary = staging.path().join("selected-binary");
-            archive::extract(&artifact, kind, recipe.member.as_deref().unwrap(), &binary)?;
+            archive::extract(&artifact, kind, plan.member.as_deref().context("Archive plan has no resolved member")?, &binary)?;
             binary
         };
         update::verify_installable(&binary, &plan)?;
@@ -834,6 +926,8 @@ mod tests {
         assert_eq!(installer("toast-linux-amd64.zip"), Some("zip"));
         assert_eq!(installer("tty7-26.9.2-linux-x86_64.AppImage"), Some("appimage"));
         assert_eq!(installer("checksums.sha256"), None);
+        assert_eq!(installer("hatchzip_amd64.deb"), Some("deb"));
+        assert_eq!(installer("hatchzip-x86_64.rpm"), None);
         if std::env::consts::ARCH == "x86_64" {
             assert!(matches_machine("microneo-1.1.27-linux64.tar.gz"));
             assert!(matches_machine("ferrite-linux-x64.tar.gz"));
