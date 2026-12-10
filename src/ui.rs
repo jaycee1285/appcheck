@@ -1374,7 +1374,7 @@ fn handle(
         KeyCode::Char('T') if app.is_some() => {
             let index = app.unwrap();
             state.mode = Mode::Task(Box::new(crate::ui_task::Task::start(ledger.clone(), move |ledger, dialog| {
-                let options = crate::trial::Options { candidate: false, discover: true, cargo: true, cargo_only: false };
+                let options = crate::trial::Options { candidate: false, discover: true, cargo: true, cargo_only: false, failed_only: false };
                 crate::trial::trial_with(ledger, Some(index), options, &|line| dialog.message(line), dialog.cancel_flag())
             })));
         }

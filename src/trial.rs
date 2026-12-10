@@ -41,6 +41,8 @@ pub struct Options {
     pub cargo: bool,
     /// Only the cargo recipes (forge and discovered records are skipped).
     pub cargo_only: bool,
+    /// Only records whose every trial so far failed (the `(!)` set): a final pass.
+    pub failed_only: bool,
 }
 
 /// Why an app was or was not tried.
@@ -419,7 +421,8 @@ impl Pass<'_> {
                 if let Err(error) = crate::cargo_strategy::apply(trial, &plan, self.cancel, |line| progress(format!("{name}: {line}"))) {
                     // Keep the compiler's own words: a missing -sys library is the usual cause.
                     let detail = format!("{error:#}");
-                    let cause = detail.lines().find(|l| l.contains("error:") && !l.contains("could not compile")).unwrap_or("").trim().to_string();
+                    // The first real compiler or build-script error, not cargo's "failed to compile" wrapper.
+                    let cause = detail.lines().map(str::trim).find(|l| (l.starts_with("error[") || l.starts_with("error:") || l.contains("Package ") && l.contains("was not found")) && !l.contains("could not compile") && !l.contains("failed to compile")).unwrap_or("").to_string();
                     return Ok(Outcome { release, ..Outcome::failed("install", "build-failed", if cause.is_empty() { detail } else { cause }) });
                 }
                 Outcome { release, stage: "installed", ..Default::default() }
@@ -516,6 +519,9 @@ pub fn trial_with(ledger: &mut Ledger, only: Option<usize>, options: Options, pr
             continue;
         }
         let candidacy = candidacy(app);
+        if options.failed_only && !crate::doctor::cannot_install(app) {
+            continue;
+        }
         if options.cargo_only && candidacy != Candidacy::TryCargo {
             continue;
         }
