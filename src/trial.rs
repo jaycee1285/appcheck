@@ -39,6 +39,8 @@ pub struct Options {
     /// Also build cargo recipes into the trial tree (slow; run inside
     /// `nix develop ./nixld-candidate#build` so crates find their -dev libraries).
     pub cargo: bool,
+    /// Only the cargo recipes (forge and discovered records are skipped).
+    pub cargo_only: bool,
 }
 
 /// Why an app was or was not tried.
@@ -320,7 +322,11 @@ pub fn trial_with(ledger: &mut Ledger, only: Option<usize>, options: Options, pr
         if only.is_some_and(|o| o != index) || (only.is_none() && app.disposition == Disposition::Archived) {
             continue;
         }
-        match candidacy(app) {
+        let candidacy = candidacy(app);
+        if options.cargo_only && candidacy != Candidacy::TryCargo {
+            continue;
+        }
+        match candidacy {
             Candidacy::Try => indices.push(index),
             Candidacy::TryCargo if options.cargo || only.is_some() => indices.push(index),
             Candidacy::TryCargo => *not_tried.entry("cargo (use --cargo inside nixld-candidate#build)".into()).or_default() += 1,
@@ -377,9 +383,15 @@ pub fn trial_with(ledger: &mut Ledger, only: Option<usize>, options: Options, pr
     let mut trial = Ledger::open(&trial_path)?;
 
     let mut installed = Vec::new();
+    let table = if options.candidate { "trial_candidate" } else { "trial" };
     for &index in &indices {
         if outcomes.contains_key(&index) {
             continue;
+        }
+        // Checkpoint: a run killed mid-sweep (cargo builds can exhaust memory)
+        // keeps every receipt it already earned.
+        if !outcomes.is_empty() {
+            save(ledger, &outcomes, table)?;
         }
         ensure!(!cancel.load(Ordering::Acquire), "Trial cancelled; nothing was installed for real");
         let name = trial.apps[index].name.clone();
@@ -393,7 +405,7 @@ pub fn trial_with(ledger: &mut Ledger, only: Option<usize>, options: Options, pr
                 match crate::cargo_strategy::apply(&mut trial, &plan, cancel, |line| progress(format!("{name}: {line}"))) {
                     Ok(()) => {
                         installed.push(index);
-                        outcomes.insert(index, Outcome { release: Some(release), stage: "installed", ..Default::default() });
+                        outcomes.insert(index, Outcome { release: Some(release), stage: "installed", verdict: "installed-unchecked".into(), detail: "built; window check pending (run interrupted?)".into(), ..Default::default() });
                     }
                     Err(error) => {
                         // Keep the compiler's own words: a missing -sys library is the usual cause.
@@ -424,7 +436,7 @@ pub fn trial_with(ledger: &mut Ledger, only: Option<usize>, options: Options, pr
         match result {
             Ok(()) => {
                 installed.push(index);
-                outcomes.insert(index, Outcome { release: Some(release), asset: Some(asset), picked, stage: "installed", ..Default::default() });
+                outcomes.insert(index, Outcome { release: Some(release), asset: Some(asset), picked, stage: "installed", verdict: "installed-unchecked".into(), detail: "installed; window check pending (run interrupted?)".into(), ..Default::default() });
             }
             Err(error) => {
                 progress(format!("{name}: install failed"));
@@ -484,7 +496,6 @@ pub fn trial_with(ledger: &mut Ledger, only: Option<usize>, options: Options, pr
         }
     }
 
-    let table = if options.candidate { "trial_candidate" } else { "trial" };
     save(ledger, &outcomes, table)?;
     drop(trial);
     drop(root); // sweep the throwaway installs

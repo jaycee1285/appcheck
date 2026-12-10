@@ -268,18 +268,19 @@ fn main() -> Result<()> {
             println!("{}", intake::configure_source(&mut ledger, index, &dialog::Console)?);
             Ok(())
         }
-        [command, flags @ ..] if command == "trial-all" && flags.iter().all(|f| matches!(f.as_str(), "--candidate" | "--discover" | "--cargo")) => {
+        [command, flags @ ..] if command == "trial-all" && flags.iter().all(|f| matches!(f.as_str(), "--candidate" | "--discover" | "--cargo" | "--cargo-only")) => {
             let options = trial::Options {
                 candidate: flags.iter().any(|f| f == "--candidate"),
                 discover: flags.iter().any(|f| f == "--discover"),
-                cargo: flags.iter().any(|f| f == "--cargo"),
+                cargo: flags.iter().any(|f| f == "--cargo" || f == "--cargo-only"),
+                cargo_only: flags.iter().any(|f| f == "--cargo-only"),
             };
             println!("{}", trial::trial(&mut ledger, None, options)?);
             Ok(())
         }
         [query, command, flags @ ..] if command == "trial" && flags.iter().all(|f| f == "--candidate") => {
             let index = ledger.find(query)?;
-            let options = trial::Options { candidate: !flags.is_empty(), discover: true, cargo: true };
+            let options = trial::Options { candidate: !flags.is_empty(), discover: true, cargo: true, cargo_only: false };
             println!("{}", trial::trial(&mut ledger, Some(index), options)?);
             Ok(())
         }

@@ -40,6 +40,8 @@
         # Games/media/common C deps.
         media = [ SDL2 openal ffmpeg libsndfile ];
         misc = [ icu libsecret sqlite curl libusb1 libxshmfence libxkbfile ];
+        # hope-agent (Electron): libgbm.so.1. leaftop (Vala): libgee-0.8.so.2, libgudev-1.0.so.0.
+        discovered = [ libgbm libgee libgudev ];
       };
       # Default outputs lie: gstreamer's is `bin`, krb5's library lives in `lib`.
       # Take `out` plus `lib` (when present) so the shared objects are always linked.
