@@ -341,9 +341,12 @@ fn check_app(stage: &Stage, ledger: &Ledger, index: usize, out: &Path, fhs: Opti
     ensure!(program.exists(), "Launch program is missing: {}", program.display());
     let args: Vec<String> = launch.args.iter().map(|a| if a.starts_with('~') { expand_path(a).to_string_lossy().into_owned() } else { a.clone() }).collect();
     // The artifact identity: the AppImage for appimage-run launches, else the program.
-    let artifact = if program.file_name().is_some_and(|n| n == "appimage-run") {
+    // appimage-run may follow a wrapper (`env -u WAYLAND_DISPLAY appimage-run …`).
+    let words: Vec<&str> = std::iter::once(program.to_str().unwrap_or_default()).chain(args.iter().map(String::as_str)).collect();
+    let appimage_at = words.iter().position(|w| Path::new(w).file_name().is_some_and(|n| n == "appimage-run"));
+    let artifact = if let Some(at) = appimage_at {
         // appimage-run exits 0 silently on a missing file; that must never read as a pass.
-        let image = args.iter().find(|a| !a.starts_with('-')).map(PathBuf::from).context("appimage-run launch names no AppImage")?;
+        let image = words[at + 1..].iter().find(|a| !a.starts_with('-')).map(PathBuf::from).context("appimage-run launch names no AppImage")?;
         ensure!(image.exists(), "AppImage is missing: {}", image.display());
         Some(image)
     } else {
@@ -368,21 +371,53 @@ fn check_app(stage: &Stage, ledger: &Ledger, index: usize, out: &Path, fhs: Opti
     })
 }
 
-fn out_dir() -> Result<PathBuf> {
+pub(crate) fn out_dir(kind: &str) -> Result<PathBuf> {
     let base = expand_path(&std::env::var("APPTRACK_LAUNCH_OUT").unwrap_or_else(|_| "~/syncthing/tmp".into()));
-    let dir = base.join(format!("apptrack-launch-{}", crate::update::timestamp()));
+    let dir = base.join(format!("apptrack-{kind}-{}", crate::update::timestamp()));
     fs::create_dir_all(&dir).with_context(|| format!("Cannot create {}", dir.display()))?;
     Ok(dir)
 }
 
-/// Every non-archived app whose recorded launch is a GUI, or the one `query` names.
-pub fn check(ledger: &mut Ledger, only: Option<usize>) -> Result<String> {
+/// Launch-check `indices` of `ledger` on one stage, save receipts into that
+/// ledger, and write the contact sheet (with `extra` lines under "Not launched").
+pub(crate) fn run_batch(ledger: &mut Ledger, indices: &[usize], out: &Path, extra: &[String], progress: &dyn Fn(String)) -> Result<(Vec<AppReport>, Vec<String>, bool)> {
     let missing = missing_tools();
     ensure!(
         missing.is_empty(),
-        "Launch check needs {} on PATH (run inside `nix develop` from the AppTrack repo for grim)",
+        "Launch check needs {} on PATH (installed AppTrack carries them via Home Manager; in the repo use `nix develop`)",
         missing.join(", ")
     );
+    let fhs = std::env::var_os("APPTRACK_FHS").map(PathBuf::from).or_else(|| on_path("steam-run"));
+    progress("Starting headless labwc…".into());
+    let stage = Stage::start()?;
+    let mut reports = Vec::new();
+    let mut skipped: Vec<String> = extra.to_vec();
+    for &index in indices {
+        let name = ledger.apps[index].name.clone();
+        progress(format!("Launching {name} (sandboxed, headless)…"));
+        match check_app(&stage, ledger, index, out, fhs.as_deref()) {
+            Ok(report) => {
+                progress(format!("{name}: {}", report.runs.iter().map(|r| format!("{} {}", r.context, r.verdict)).collect::<Vec<_>>().join(" · ")));
+                reports.push(report);
+            }
+            Err(error) => {
+                progress(format!("{name}: skipped: {error:#}"));
+                skipped.push(format!("{name}: {error:#}"));
+            }
+        }
+    }
+    drop(stage);
+    save(ledger, &reports)?;
+    write_sheet(out, &reports, &skipped)?;
+    Ok((reports, skipped, fhs.is_some()))
+}
+
+/// Every non-archived app whose recorded launch is a GUI, or the one `query` names.
+pub fn check(ledger: &mut Ledger, only: Option<usize>) -> Result<String> {
+    check_with(ledger, only, &|line| eprintln!("{line}"))
+}
+
+pub fn check_with(ledger: &mut Ledger, only: Option<usize>, progress: &dyn Fn(String)) -> Result<String> {
     let indices: Vec<usize> = match only {
         Some(index) => vec![index],
         None => ledger
@@ -393,29 +428,9 @@ pub fn check(ledger: &mut Ledger, only: Option<usize>) -> Result<String> {
             .map(|(i, _)| i)
             .collect(),
     };
-    let fhs = std::env::var_os("APPTRACK_FHS").map(PathBuf::from).or_else(|| on_path("steam-run"));
-    let out = out_dir()?;
-    let stage = Stage::start()?;
-    let mut reports = Vec::new();
-    let mut skipped = Vec::new();
-    for index in indices {
-        let name = ledger.apps[index].name.clone();
-        eprint!("{name}… ");
-        match check_app(&stage, ledger, index, &out, fhs.as_deref()) {
-            Ok(report) => {
-                eprintln!("{}", report.runs.iter().map(|r| format!("{} {}", r.context, r.verdict)).collect::<Vec<_>>().join(" · "));
-                reports.push(report);
-            }
-            Err(error) => {
-                eprintln!("skipped: {error:#}");
-                skipped.push(format!("{name}: {error:#}"));
-            }
-        }
-    }
-    drop(stage);
-    save(ledger, &reports)?;
-    write_sheet(&out, &reports, &skipped)?;
-    Ok(summary(&out, &reports, &skipped, fhs.is_some()))
+    let out = out_dir("launch")?;
+    let (reports, skipped, fhs) = run_batch(ledger, &indices, &out, &[], progress)?;
+    Ok(summary(&out, &reports, &skipped, fhs))
 }
 
 fn generation() -> String {

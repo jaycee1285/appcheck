@@ -89,9 +89,92 @@ pub fn presence_marker(app: &App) -> &'static str {
     ) {
         "iP"
     } else if realized {
-        "\\/"
+        // `!!`: installed, but the latest launch check on this NixOS generation failed.
+        // Tray/bar apps legitimately have no window, so only real failures flag.
+        match current_launch(app) {
+            Some(run) if !matches!(run.verdict.as_str(), "renders" | "alive-no-window") => "!!",
+            _ => "\\/",
+        }
+    } else if app.trial.as_ref().is_some_and(|t| t.would_run()) {
+        // `[+`: not installed, but a throwaway trial install ran.
+        "[+"
     } else {
         "[]"
+    }
+}
+
+fn current_system() -> Option<String> {
+    std::fs::read_link("/run/current-system").ok().map(|p| p.display().to_string())
+}
+
+/// The latest launch check's best run, if it was made on the running NixOS generation.
+/// (The artifact hash is compared in the doctor report only; hashing AppImages per
+/// frame would stall the map.)
+pub fn current_launch(app: &App) -> Option<&crate::ledger::LaunchRun> {
+    let check = app.launch_check.as_ref()?;
+    (Some(&check.system) == current_system().as_ref()).then(|| check.best()).flatten()
+}
+
+fn sha256_file(path: &std::path::Path) -> Option<String> {
+    use sha2::Digest;
+    let mut hash = sha2::Sha256::new();
+    std::io::copy(&mut std::fs::File::open(path).ok()?, &mut hash).ok()?;
+    Some(format!("{:x}", hash.finalize()))
+}
+
+fn ago(unix: Option<i64>) -> String {
+    let Some(at) = unix else { return "at an unrecorded time".into() };
+    let days = (crate::update::timestamp() - at).max(0) / 86_400;
+    match days {
+        0 => "today".into(),
+        1 => "yesterday".into(),
+        n => format!("{n} days ago"),
+    }
+}
+
+/// Launch-check and trial evidence, with whether it still applies.
+pub fn runs_section(app: &App) -> String {
+    let mut lines = Vec::new();
+    if let Some(check) = &app.launch_check {
+        let system = current_system();
+        let stale_system = system.as_ref() != Some(&check.system);
+        // Same identity rule as the launch check: the AppImage after appimage-run, else the program.
+        let changed = check.artifact_sha256.as_ref().and_then(|expected| {
+            let launch = app.launch.as_ref()?;
+            let words: Vec<&String> = std::iter::once(&launch.program).chain(&launch.args).collect();
+            let artifact = match words.iter().position(|w| w.ends_with("appimage-run")) {
+                Some(at) => expand_path(words[at + 1..].iter().find(|w| !w.starts_with('-'))?),
+                None => expand_path(&check.program),
+            };
+            Some(sha256_file(&artifact).as_ref() != Some(expected))
+        });
+        for run in &check.runs {
+            lines.push(format!("launch check ({}) {}: {}", run.context, run.verdict, run.detail));
+        }
+        lines.push(format!(
+            "checked {}{}{}",
+            ago(check.checked_at_unix),
+            if stale_system { " · on an older NixOS generation: re-run" } else { " · this NixOS generation" },
+            match changed {
+                Some(true) => " · binary changed since: re-run",
+                Some(false) => " · same binary",
+                None => "",
+            }
+        ));
+    }
+    if let Some(trial) = &app.trial {
+        lines.push(format!(
+            "trial {} {}: {} ({})",
+            trial.release.as_deref().unwrap_or(""),
+            trial.verdict,
+            trial.detail.lines().next().unwrap_or(""),
+            ago(trial.tried_at_unix)
+        ));
+    }
+    if lines.is_empty() {
+        "not checked; `apptrack <app> launch-check` (installed) or `<app> trial` (not installed)".into()
+    } else {
+        lines.join("\n")
     }
 }
 
@@ -123,6 +206,23 @@ pub fn install_assessment(app: &App) -> InstallAssessment {
     };
     if app.disposition == crate::ledger::Disposition::Archived {
         return InstallAssessment { verdict: Unavailable, reason: "Move this archived record to Considering before installing." };
+    }
+    // Measured evidence outranks the installer-shape heuristics below.
+    if let Some(run) = current_launch(app) {
+        return match run.verdict.as_str() {
+            "renders" => InstallAssessment { verdict: Ready, reason: "Launch check renders on this NixOS generation; see Runs." },
+            "alive-no-window" => InstallAssessment { verdict: Ready, reason: "Launch check: runs without a window (tray/bar); see Runs." },
+            _ => InstallAssessment { verdict: Review, reason: "Launch check failed on this NixOS generation; see Runs for the cause." },
+        };
+    }
+    if !exists_on_disk(app) {
+        if let Some(trial) = &app.trial {
+            return if trial.would_run() {
+                InstallAssessment { verdict: Ready, reason: "Trial install ran (throwaway tree); see Runs." }
+            } else {
+                InstallAssessment { verdict: Review, reason: "Trial install did not run; see Runs for the cause." }
+            };
+        }
     }
     if matches!(recipe.installer.as_str(), "appimage" | "appimage-appdir") {
         return InstallAssessment { verdict: Review, reason: "AppImage needs a NixOS launch and bundled-library check." };
@@ -291,7 +391,7 @@ pub fn report_with_sections(app: &App, raw_record: &str, source_open: bool, reco
     };
     let assessment = install_assessment(app);
     format!(
-        "App: {}\nOn Disk: {}\nStatus: {}\nledger installed: {}\neffective version: {}{}\noutcome: {}\nreview: {}\narchived because: {}\n\nPresent:\n{}\n\nInstall: {}\n{}\n\n{}\n\n{}",
+        "App: {}\nOn Disk: {}\nStatus: {}\nledger installed: {}\neffective version: {}{}\noutcome: {}\nreview: {}\narchived because: {}\n\nPresent:\n{}\n\nInstall: {}\n{}\n\nRuns:\n{}\n\n{}\n\n{}",
         app.name,
         disk_label(app),
         match app.disposition {
@@ -314,9 +414,58 @@ pub fn report_with_sections(app: &App, raw_record: &str, source_open: bool, reco
         observed_paths,
         assessment.verdict.label(),
         assessment.reason,
+        runs_section(app),
         source,
         ledger_record,
     )
+}
+
+#[cfg(test)]
+mod run_evidence_tests {
+    use super::*;
+    use crate::ledger::{LaunchCheck, LaunchRun, Trial};
+
+    fn app_with(path: &std::path::Path) -> App {
+        let toml = format!(
+            "[[apps]]\nidentity = \"x\"\nname = \"x\"\ncategory = \"c\"\ndisposition = \"considering\"\ninstalled_paths = [{path:?}]\n[apps.recipe]\nsource = \"github\"\nrepo = \"x/x\"\nasset = \"x\"\ninstaller = \"binary-copy\"\ndestination = {path:?}\n[apps.launch]\nprogram = {path:?}\nargs = []\ngui = true\n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("l.toml");
+        std::fs::write(&file, format!("schema_version = 1\n{toml}")).unwrap();
+        crate::ledger::Ledger::open(&file).unwrap().apps.remove(0)
+    }
+
+    #[test]
+    fn markers_follow_current_launch_checks_and_trials() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("tool");
+        std::fs::write(&installed, b"bin").unwrap();
+        let system = current_system().unwrap_or_default();
+        let check = |verdict: &str, system: &str| LaunchCheck {
+            system: system.into(),
+            runs: vec![LaunchRun { context: "nix-ld".into(), verdict: verdict.into(), detail: String::new() }],
+            ..Default::default()
+        };
+        let mut app = app_with(&installed);
+        assert_eq!(presence_marker(&app), "\\/");
+        app.launch_check = Some(check("failed", &system));
+        if !system.is_empty() {
+            assert_eq!(presence_marker(&app), "!!");
+            assert_eq!(install_assessment(&app).verdict, InstallVerdict::Review);
+        }
+        app.launch_check = Some(check("failed", "/nix/store/older-generation"));
+        assert_eq!(presence_marker(&app), "\\/", "a check from another generation is stale, not a verdict");
+        app.launch_check = Some(check("alive-no-window", &system));
+        assert_eq!(presence_marker(&app), "\\/");
+
+        let mut absent = app_with(&dir.path().join("missing"));
+        assert_eq!(presence_marker(&absent), "[]");
+        absent.trial = Some(Trial { verdict: "renders".into(), ..Default::default() });
+        assert_eq!(presence_marker(&absent), "[+");
+        absent.trial = Some(Trial { verdict: "recipe-broken".into(), ..Default::default() });
+        assert_eq!(presence_marker(&absent), "[]");
+        assert!(runs_section(&absent).contains("recipe-broken"));
+    }
 }
 
 #[cfg(test)]

@@ -281,6 +281,11 @@ fn run_once(prefix: &[&str], bin: &Path) -> String {
     }
 }
 
+/// `<bin> --version`, 5s, no stdin: "ok: …", "exit N: …", or why it did not run.
+pub(crate) fn run_version(bin: &Path) -> String {
+    run_once(&[], bin)
+}
+
 pub(crate) struct BinaryReport {
     pub path: PathBuf,
     pub sha256: String,

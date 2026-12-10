@@ -53,6 +53,58 @@ pub struct App {
     #[serde(default)]
     pub installations: Vec<Installation>,
     pub nix_migration: Option<NixMigration>,
+    pub launch_check: Option<LaunchCheck>,
+    pub trial: Option<Trial>,
+}
+
+/// `[apps.launch_check]`, written by `launch-check`/`launch-all`.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct LaunchCheck {
+    pub checked_at_unix: Option<i64>,
+    #[serde(default)]
+    pub program: String,
+    pub artifact_sha256: Option<String>,
+    #[serde(default)]
+    pub system: String,
+    #[serde(default)]
+    pub runs: Vec<LaunchRun>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct LaunchRun {
+    #[serde(default)]
+    pub context: String,
+    #[serde(default)]
+    pub verdict: String,
+    #[serde(default)]
+    pub detail: String,
+}
+
+impl LaunchCheck {
+    /// The run that rendered, else the first (nix-ld) run.
+    pub fn best(&self) -> Option<&LaunchRun> {
+        self.runs.iter().find(|r| r.verdict == "renders").or(self.runs.first())
+    }
+}
+
+/// `[apps.trial]`, written by `trial`/`trial-all` (throwaway install, nothing real).
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Trial {
+    pub tried_at_unix: Option<i64>,
+    pub release: Option<String>,
+    #[serde(default)]
+    pub verdict: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub system: String,
+}
+
+impl Trial {
+    /// Rendered or answered `--version` in the trial tree.
+    pub fn would_run(&self) -> bool {
+        self.verdict.starts_with("renders") || self.verdict == "runs"
+    }
 }
 
 #[derive(Clone, Debug)]

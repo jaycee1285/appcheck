@@ -105,52 +105,60 @@ pub struct Companion {
 /// `-`/`_`/`.`/end may change; `glibc2.31` or a digit inside a name never does.
 /// Directories only: the final filename becomes the installed command name.
 pub(crate) fn member_pattern(member: &str, tag: &str) -> String {
-    let version = tag.strip_prefix('v').unwrap_or(tag);
     let (dirs, file) = match member.rsplit_once('/') {
         Some((dirs, file)) => (dirs, file),
         None => return member.to_string(),
     };
-    let templated = dirs
-        .split('/')
-        .map(|part| {
-            for (token, replacement) in [(tag, "{tag}"), (version, "{version}")] {
-                if token.is_empty() || !token.bytes().any(|b| b.is_ascii_digit()) {
-                    continue;
-                }
-                let bytes = part.as_bytes();
-                if let Some((i, _)) = part.match_indices(token).find(|(i, _)| {
-                    let end = i + token.len();
-                    (*i == 0 || matches!(bytes[i - 1], b'-' | b'_'))
-                        && (end == bytes.len()
-                            || (b"-_".contains(&bytes[end]))
-                            || (bytes[end] == b'.' && !bytes.get(end + 1).is_some_and(u8::is_ascii_digit)))
-                }) {
-                    return format!("{}{}{}", &part[..i], replacement, &part[i + token.len()..]);
-                }
-            }
-            part.to_string()
-        })
-        .collect::<Vec<_>>()
-        .join("/");
+    let templated = dirs.split('/').map(|part| template_part(part, tag)).collect::<Vec<_>>().join("/");
     format!("{templated}/{file}")
 }
 
-/// The one delimiter-bounded `v?N.N[.N…]` token in a member's directories,
-/// for recipes saved but never installed (no release to anchor on). Two
-/// distinct tokens are ambiguous and yield `None`.
-fn version_token(member: &str) -> Option<String> {
-    let dirs = member.rsplit_once('/')?.0;
+/// Replace the first whole release token in one name (`{tag}` before `{version}`).
+pub(crate) fn template_part(part: &str, tag: &str) -> String {
+    let version = tag.strip_prefix('v').unwrap_or(tag);
+    for (token, replacement) in [(tag, "{tag}"), (version, "{version}")] {
+        if token.is_empty() || !token.bytes().any(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let bytes = part.as_bytes();
+        if let Some((i, _)) = part.match_indices(token).find(|(i, _)| {
+            let end = i + token.len();
+            (*i == 0 || matches!(bytes[i - 1], b'-' | b'_'))
+                && (end == bytes.len()
+                    || (b"-_".contains(&bytes[end]))
+                    || (bytes[end] == b'.' && !bytes.get(end + 1).is_some_and(u8::is_ascii_digit)))
+        }) {
+            return format!("{}{}{}", &part[..i], replacement, &part[i + token.len()..]);
+        }
+    }
+    part.to_string()
+}
+
+/// The one delimiter-bounded `v?N.N[.N…]` token in `text`, for recipes saved but
+/// never installed (no release to anchor on). Two distinct tokens are ambiguous
+/// and yield `None`. A token's trailing extension (`1.2.0.tar.gz`) is dropped.
+fn version_token(text: &str) -> Option<String> {
     let mut found: Vec<String> = Vec::new();
-    for part in dirs.split('/') {
+    for part in text.split('/') {
         for token in part.split(['-', '_']) {
-            let bare = token.strip_prefix('v').unwrap_or(token);
-            let pieces: Vec<_> = bare.split('.').collect();
-            if pieces.len() >= 2 && pieces.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) && !found.iter().any(|f| f == token) {
-                found.push(token.to_string());
+            let (prefix, bare) = match token.strip_prefix('v') {
+                Some(rest) => ("v", rest),
+                None => ("", token),
+            };
+            let numeric: Vec<&str> = bare.split('.').take_while(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())).collect();
+            if numeric.len() >= 2 {
+                let candidate = format!("{prefix}{}", numeric.join("."));
+                if !found.contains(&candidate) {
+                    found.push(candidate);
+                }
             }
         }
     }
     (found.len() == 1).then(|| found.remove(0))
+}
+
+fn member_version_token(member: &str) -> Option<String> {
+    version_token(member.rsplit_once('/')?.0)
 }
 
 /// Rewrite every recipe whose archive member still pins a literal release
@@ -163,21 +171,21 @@ pub fn repair_members(ledger: &mut Ledger, apply: bool) -> Result<String> {
     for (index, app) in ledger.apps.iter().enumerate() {
         let Some(recipe) = &app.recipe else { continue };
         let anchor = app.provenance.release.clone().or_else(|| app.version.clone());
-        let mut fix = |field: &str, value_in: &str| -> Option<String> {
+        let mut fix = |field: &str, value_in: &str, pattern: fn(&str, &str) -> String, token: fn(&str) -> Option<String>| -> Option<String> {
             if value_in.contains('{') {
                 return None;
             }
-            // Prefer the installed release; fall back to the path's single version token.
-            let (release, template) = match anchor.clone().filter(|r| member_pattern(value_in, r) != value_in) {
+            // Prefer the installed release; fall back to the value's single version token.
+            let (release, template) = match anchor.clone().filter(|r| pattern(value_in, r) != value_in) {
                 Some(release) => {
-                    let template = member_pattern(value_in, &release);
+                    let template = pattern(value_in, &release);
                     (release, template)
                 }
                 None => {
                     // The real tag is unknown: `v{version}`/`{version}` resolve either way.
-                    let token = version_token(value_in)?;
-                    let bare = token.strip_prefix('v').unwrap_or(&token).to_string();
-                    let template = member_pattern(value_in, &format!("v{bare}")).replace("{tag}", "v{version}");
+                    let found = token(value_in)?;
+                    let bare = found.strip_prefix('v').unwrap_or(&found).to_string();
+                    let template = pattern(value_in, &format!("v{bare}")).replace("{tag}", "v{version}");
                     (format!("v{bare}"), template)
                 }
             };
@@ -186,8 +194,17 @@ pub fn repair_members(ledger: &mut Ledger, apply: bool) -> Result<String> {
                 template
             })
         };
-        let member = recipe.member.as_deref().and_then(|m| fix("member", m));
-        let companions: Vec<Option<String>> = recipe.companions.iter().map(|c| fix("companion", c)).collect();
+        let forge = matches!(recipe.source.as_str(), "github" | "gitlab" | "codeberg");
+        let asset = (forge && !recipe.asset.is_empty()).then(|| fix("asset", &recipe.asset, template_part, version_token)).flatten();
+        let member = recipe.member.as_deref().and_then(|m| fix("member", m, member_pattern, member_version_token));
+        let companions: Vec<Option<String>> = recipe.companions.iter().map(|c| fix("companion", c, member_pattern, member_version_token)).collect();
+        if let Some(asset) = &asset {
+            doc["apps"][index]["recipe"]["asset"] = value(asset);
+            if member.is_none() && companions.iter().all(Option::is_none) {
+                changed += 1;
+                continue;
+            }
+        }
         if member.is_none() && companions.iter().all(Option::is_none) {
             if let Some(m) = recipe.member.as_deref().filter(|m| !m.contains('{')) {
                 let dirs = m.rsplit_once('/').map_or("", |d| d.0);
@@ -1545,6 +1562,24 @@ arch = "{arch}"
         );
         assert_eq!(fs::read_to_string(&ledger_path)?, external);
         Ok(())
+    }
+
+    #[test]
+    fn asset_names_template_their_single_version_token() {
+        for (asset, expected) in [
+            ("az-4.9.0-linux-amd64.tar.gz", "az-{version}-linux-amd64.tar.gz"),
+            ("runyte-v0.5.0-x86_64-unknown-linux-gnu.tar.xz", "runyte-v{version}-x86_64-unknown-linux-gnu.tar.xz"),
+            ("tool_1.2.0.tar.gz", "tool_{version}.tar.gz"),
+        ] {
+            let token = version_token(asset).unwrap();
+            let bare = token.strip_prefix('v').unwrap_or(&token);
+            let template = template_part(asset, &format!("v{bare}")).replace("{tag}", "v{version}");
+            assert_eq!(template, expected);
+            assert_eq!(substitute(&template, &format!("v{bare}")), asset);
+        }
+        assert_eq!(version_token("md-cli-linux-amd64"), None);
+        assert_eq!(version_token("tool-1.2.0-glibc2.31.tar.gz").as_deref(), Some("1.2.0"), "glibc2.31 is not a version token");
+        assert_eq!(version_token("tool-1.2.0-qt-6.5.tar.gz"), None, "two version-like tokens are ambiguous");
     }
 
     #[test]

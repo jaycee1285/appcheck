@@ -725,12 +725,13 @@ fn draw(frame: &mut Frame, ledger: &Ledger, state: &mut State, rows: &[Row]) {
                 Line::raw("r          Check release artifacts"),
                 Line::raw("U / C      Using / Considering"),
                 Line::raw("x          Archive with reason"),
-                Line::raw("o          Launch"),
+                Line::raw("o / L      Launch / headless launch check"),
+                Line::raw("T          Trial install (throwaway) + check"),
                 Line::raw("u / i      Update / install selected"),
                 Line::raw("n / m      Nix check / migrate"),
                 Line::raw("g / G      Update Using / + Considering"),
-                Line::raw("R          Reload ledger"),
-                Line::raw("q          Back / quit"),
+                Line::raw("R / q      Reload ledger / back, quit"),
+                Line::raw("!! [+      Check failed / trial ran: install"),
                 Line::raw("Esc / ?    Close help"),
             ],
             21,
@@ -1358,6 +1359,20 @@ fn handle(
             let recipe = ledger.apps[app.unwrap()].launch.as_ref().context("No launch recipe recorded. Add [apps.launch] with program, args and gui to the TOML, then r to reload.")?;
             state.message = launch(terminal, recipe)?;
         }
+        // L: launch the installed app in a sandboxed headless stage; T: trial-install
+        // an uninstalled one into a throwaway tree. Both record evidence only.
+        KeyCode::Char('L') if app.is_some() => {
+            let index = app.unwrap();
+            state.mode = Mode::Task(Box::new(crate::ui_task::Task::start(ledger.clone(), move |ledger, dialog| {
+                crate::launch_check::check_with(ledger, Some(index), &|line| dialog.message(line))
+            })));
+        }
+        KeyCode::Char('T') if app.is_some() => {
+            let index = app.unwrap();
+            state.mode = Mode::Task(Box::new(crate::ui_task::Task::start(ledger.clone(), move |ledger, dialog| {
+                crate::trial::trial_with(ledger, Some(index), &|line| dialog.message(line), dialog.cancel_flag())
+            })));
+        }
         KeyCode::Char('n') if app.is_some() => {
             let index = app.unwrap();
             state.mode = Mode::Task(Box::new(crate::ui_task::Task::start(
@@ -1691,6 +1706,8 @@ mod tests {
         let text = render(&ledger, &mut state, 87, 22)?.join("\n");
         assert!(text.contains("c          Check all source routes"), "{text}");
         assert!(text.contains("r          Check release artifacts"), "{text}");
+        assert!(text.contains("T          Trial install"), "{text}");
+        assert!(text.contains("Esc / ?    Close help"), "last help line must not be clipped: {text}");
         assert!(!text.contains("Resize to continue"), "{text}");
         Ok(())
     }

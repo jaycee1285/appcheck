@@ -257,6 +257,8 @@ fn draft(repo: &str, name: &str, category: &str, description: &str) -> App {
         recipe: None,
         installations: vec![],
         nix_migration: None,
+        launch_check: None,
+        trial: None,
     }
 }
 
