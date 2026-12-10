@@ -99,6 +99,21 @@ fn git_revision(repo: &str, dialog: &dyn Dialog) -> Result<String> {
     Ok(revision)
 }
 
+/// For a trial: the package to build from a Rust repo with no Linux release
+/// binary: the one named after the repo, else the first with a binary target.
+/// Returns (package, bins, pinned HEAD commit).
+pub(crate) fn source_pick(repo: &str, dialog: &dyn Dialog) -> Result<(String, Vec<String>, String)> {
+    let want = repo.rsplit('/').next().unwrap_or(repo).to_ascii_lowercase();
+    let options: Vec<Candidate> = candidates(repo, dialog)?.into_iter().filter(|c| !c.bins.is_empty() || c.main).collect();
+    let chosen = options
+        .iter()
+        .find(|c| c.package.to_ascii_lowercase() == want)
+        .or(options.first())
+        .context("No Cargo package with a binary target in this repository")?;
+    let bins = if chosen.bins.is_empty() { vec![chosen.package.clone()] } else { chosen.bins.clone() };
+    Ok((chosen.package.clone(), bins, git_revision(repo, dialog)?))
+}
+
 fn dz_checkout(repo: &str) -> Result<Option<String>> {
     let name = repo.split('/').next_back().context("Missing repository name")?;
     ensure!(crate::update::safe_name(name), "Unsafe checkout name");

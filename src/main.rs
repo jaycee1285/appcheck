@@ -268,6 +268,14 @@ fn main() -> Result<()> {
             println!("{}", intake::configure_source(&mut ledger, index, &dialog::Console)?);
             Ok(())
         }
+        [command] if command == "archive-unrunnable" => {
+            println!("{}", trial::archive_unrunnable(&mut ledger, false)?);
+            Ok(())
+        }
+        [command, flag] if command == "archive-unrunnable" && flag == "--apply" => {
+            println!("{}", trial::archive_unrunnable(&mut ledger, true)?);
+            Ok(())
+        }
         [command, flags @ ..] if command == "trial-all" && flags.iter().all(|f| matches!(f.as_str(), "--candidate" | "--discover" | "--cargo" | "--cargo-only")) => {
             let options = trial::Options {
                 candidate: flags.iter().any(|f| f == "--candidate"),

@@ -36,6 +36,10 @@ fn on_path(program: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+pub(crate) fn network_allowed() -> bool {
+    std::env::var("APPTRACK_LAUNCH_NET").is_ok_and(|v| v == "1")
+}
+
 pub(crate) fn missing_tools() -> Vec<&'static str> {
     TOOLS.iter().copied().filter(|t| on_path(t).is_none()).collect()
 }
@@ -164,7 +168,13 @@ pub(crate) fn classify(stderr: &str, signal: bool) -> String {
     if (lower.contains("usage:") || lower.contains("\ncommands:")) && (lower.contains("--help") || lower.contains("options:")) {
         return "printed usage: launch points at a CLI, not the GUI".into();
     }
+    // Most specific first: the first matching needle wins.
     for (needle, label) in [
+        ("err_internet_disconnected", "network needed at startup (sandbox has none; retry with APPTRACK_LAUNCH_NET=1)"),
+        ("no gsettings schemas", "GSettings schemas missing (app needs its share/ tree or XDG_DATA_DIRS)"),
+        ("settings schema", "GSettings schema missing (app needs its share/ tree)"),
+        ("the application to execute does not exist", ".NET apphost without its .dll (app needs its whole folder)"),
+        ("createsurfaceerror", "wgpu found no graphics backend (Vulkan/GL surface)"),
         ("could not load the qt platform plugin", "Qt platform plugin failed"),
         ("cannot open display", "no usable display (X11-only?)"),
         ("failed to create display", "no usable display"),
@@ -173,7 +183,7 @@ pub(crate) fn classify(stderr: &str, signal: bool) -> String {
         ("vulkan", "Vulkan initialisation"),
         ("no such file or directory", "missing file at startup"),
         ("permission denied", "permission denied (sandbox or read-only path)"),
-        ("network", "network needed at startup (sandbox has none)"),
+        ("network", "network needed at startup (sandbox has none; retry with APPTRACK_LAUNCH_NET=1)"),
     ] {
         if lower.contains(needle) {
             return label.into();
@@ -224,7 +234,12 @@ fn sandboxed(stage: &Stage, home: &Path, program: &str, args: &[String], fhs: Op
             }
         }
     }
-    command.args(["--unshare-net", "--unshare-pid", "--die-with-parent", "--clearenv"]);
+    // Network stays off unless asked (APPTRACK_LAUNCH_NET=1): Electron apps that
+    // fetch at startup otherwise sit without a window.
+    if !network_allowed() {
+        command.arg("--unshare-net");
+    }
+    command.args(["--unshare-pid", "--die-with-parent", "--clearenv"]);
     let mut set = |key: &str, val: &std::ffi::OsStr| {
         command.arg("--setenv").arg(key).arg(val);
     };
@@ -390,7 +405,7 @@ pub(crate) fn out_dir(kind: &str) -> Result<PathBuf> {
 
 /// Launch-check `indices` of `ledger` on one stage, save receipts into that
 /// ledger, and write the contact sheet (with `extra` lines under "Not launched").
-pub(crate) fn run_batch(ledger: &mut Ledger, indices: &[usize], out: &Path, extra: &[String], progress: &dyn Fn(String)) -> Result<(Vec<AppReport>, Vec<String>, bool)> {
+pub(crate) fn run_batch(ledger: &mut Ledger, indices: &[usize], out: &Path, extra: &[String], progress: &dyn Fn(String), sheet: bool) -> Result<(Vec<AppReport>, Vec<String>, bool)> {
     let missing = missing_tools();
     ensure!(
         missing.is_empty(),
@@ -418,7 +433,9 @@ pub(crate) fn run_batch(ledger: &mut Ledger, indices: &[usize], out: &Path, extr
     }
     drop(stage);
     save(ledger, &reports)?;
-    write_sheet(out, &reports, &skipped)?;
+    if sheet {
+        write_sheet(out, &reports, &skipped)?;
+    }
     Ok((reports, skipped, fhs.is_some()))
 }
 
@@ -439,7 +456,7 @@ pub fn check_with(ledger: &mut Ledger, only: Option<usize>, progress: &dyn Fn(St
             .collect(),
     };
     let out = out_dir("launch")?;
-    let (reports, skipped, fhs) = run_batch(ledger, &indices, &out, &[], progress)?;
+    let (reports, skipped, fhs) = run_batch(ledger, &indices, &out, &[], progress, true)?;
     Ok(summary(&out, &reports, &skipped, fhs))
 }
 
@@ -497,7 +514,7 @@ fn escape(text: &str) -> String {
 }
 
 /// A contact sheet John can open on his phone from Syncthing.
-fn write_sheet(out: &Path, reports: &[AppReport], skipped: &[String]) -> Result<()> {
+pub(crate) fn write_sheet(out: &Path, reports: &[AppReport], skipped: &[String]) -> Result<()> {
     let mut html = String::from(
         "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>\
          <title>AppTrack launch check</title><style>body{font:14px system-ui;margin:12px;background:#111;color:#ddd}\

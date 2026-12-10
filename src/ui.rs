@@ -429,9 +429,12 @@ fn fit(text: &str, width: usize) -> String {
     result
 }
 
-fn name_cell(name: &str, width: usize, marker: &str) -> String {
+/// `flag` appends " (!)" (AppTrack tried and could not get it running); the
+/// name, not the flag, is what gets truncated.
+fn name_cell(name: &str, flagged: bool, width: usize, marker: &str) -> String {
+    let flag = if flagged { " (!)" } else { "" };
     let name_width = width.saturating_sub(3);
-    let name = fit(name, name_width);
+    let name = format!("{}{flag}", fit(name, name_width.saturating_sub(flag.len())));
     let padding = name_width.saturating_sub(name.width());
     format!("{name}{} {marker}", " ".repeat(padding))
 }
@@ -671,6 +674,7 @@ fn draw(frame: &mut Frame, ledger: &Ledger, state: &mut State, rows: &[Row]) {
                                 "  {}",
                                 name_cell(
                                     &app.name,
+                                    doctor::cannot_install(app),
                                     category_width,
                                     doctor::presence_marker(app),
                                 )
@@ -1536,12 +1540,15 @@ mod tests {
 
     #[test]
     fn presence_markers_are_two_cells_at_a_fixed_name_edge() {
-        let present = name_cell("short", 13, "\\/");
-        let absent = name_cell("a much longer application", 13, "[]");
+        let present = name_cell("short", false, 13, "\\/");
+        let absent = name_cell("a much longer application", false, 13, "[]");
+        let flagged = name_cell("a much longer application", true, 13, "[]");
         assert_eq!(present.width(), 13);
         assert_eq!(absent.width(), 13);
+        assert_eq!(flagged.width(), 13);
         assert!(present.ends_with("\\/"));
         assert!(absent.ends_with("[]"));
+        assert!(flagged.ends_with(" (!) []"), "the flag survives truncation: {flagged}");
     }
 
     #[test]

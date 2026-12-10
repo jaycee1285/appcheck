@@ -49,13 +49,30 @@
       extraList = pkgs.lib.concatMap libOutputs (pkgs.lib.concatLists (pkgs.lib.attrValues extras));
     in
     {
-      packages.${system}.default = pkgs.buildEnv {
-        name = "nixld-candidate";
-        # The configured list gets the same output rule, as NixOS's nix-ld module
-        # does; without it glib contributes binaries, not libgobject.
-        paths = pkgs.lib.unique (pkgs.lib.concatMap libOutputs configured ++ extraList);
-        pathsToLink = [ "/lib" ];
-        ignoreCollisions = true;
+      packages.${system} = {
+        default = pkgs.buildEnv {
+          name = "nixld-candidate";
+          # The configured list gets the same output rule, as NixOS's nix-ld module
+          # does; without it glib contributes binaries, not libgobject.
+          paths = pkgs.lib.unique (pkgs.lib.concatMap libOutputs configured ++ extraList);
+          pathsToLink = [ "/lib" ];
+          ignoreCollisions = true;
+        };
+        # AppImages never see nix-ld: appimage-run enters its own FHS. Its library
+        # set grows through `extraPkgs`; put this first on PATH to try it:
+        #   PATH=$(nix build ./nixld-candidate#appimage-run --print-out-paths)/bin:$PATH
+        # Promote by setting `appimage-run` in config to the same override.
+        appimage-run = pkgs.appimage-run.override {
+          extraPkgs = p: with p; [
+            # revpdf: libepoxy.so.0. gdiagram: libxdot.so.4 (graphviz), then liblzo2.so.2.
+            libepoxy graphviz lzo
+            # gitcha: wgpu found no backend; give the FHS a Vulkan loader.
+            vulkan-loader
+            # The nix-ld candidate's GUI stacks, for AppImages that do not bundle them.
+            gtk4 libadwaita webkitgtk_4_1 webkitgtk_6_0 libsoup_3 libgbm libgee libgudev
+            gst_all_1.gstreamer gst_all_1.gst-plugins-base
+          ];
+        };
       };
       # Build environment for cargo trials (`apptrack trial-all --cargo`): Rust,
       # pkg-config and the -dev outputs crates commonly probe for (fontconfig was

@@ -103,6 +103,13 @@ pub fn presence_marker(app: &App) -> &'static str {
     }
 }
 
+/// `(!)` beside a name: not installed, and every trial AppTrack ran (with the
+/// activated and, if tried, the candidate nix-ld) failed to get it running.
+pub fn cannot_install(app: &App) -> bool {
+    let trials: Vec<_> = [&app.trial, &app.trial_candidate].into_iter().flatten().collect();
+    !exists_on_disk(app) && !trials.is_empty() && trials.iter().all(|t| !t.would_run())
+}
+
 fn current_system() -> Option<String> {
     std::fs::read_link("/run/current-system").ok().map(|p| p.display().to_string())
 }
@@ -179,6 +186,18 @@ pub fn runs_section(app: &App) -> String {
         ));
         if !trial.needs_libs.is_empty() {
             lines.push(format!("  needs from nix-ld: {}", trial.needs_libs.join(", ")));
+        }
+    }
+    // Self-sufficiency: what the installed executable asks of the system up front.
+    // An app that links glibc and dlopens its display libraries needs nothing
+    // outside itself; that is a virtue worth seeing, not just a runtime detail.
+    let launched = app.launch.as_ref().map(|l| expand_path(&l.program));
+    let installed: Vec<_> = app.installed_paths.iter().map(|p| expand_path(p)).filter(|p| p.is_file()).collect();
+    // Describe what `o` runs (hatchzip's GUI, not its CLI) when that is installed.
+    let target = installed.iter().find(|p| Some(*p) == launched.as_ref()).or(installed.first());
+    if let Some(path) = target {
+        if let Some((stack, needed)) = crate::runtime_probe::describe(&path) {
+            lines.push(format!("stack: {stack} · links {needed} librar{} at startup", if needed == 1 { "y" } else { "ies" }));
         }
     }
     if lines.is_empty() {

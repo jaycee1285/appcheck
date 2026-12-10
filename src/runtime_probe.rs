@@ -114,6 +114,86 @@ fn dlopen_candidates(b: &[u8], needed: &[String]) -> BTreeSet<String> {
     out
 }
 
+/// Name the UI stack from DT_NEEDED and fingerprints in the binary. The point is
+/// prediction: apps that link little and dlopen their display libraries (winc:
+/// Slint/winit drawn on the CPU; kantor: GPUI/wgpu) run on a bare chmod +x under
+/// nix-ld, while WebKitGTK, Qt, GTK4, Electron and .NET bring dozens of
+/// version-pinned libraries, schemas or a whole folder with them.
+pub(crate) fn stack(bytes: &[u8], needed: &[String]) -> String {
+    let has = |prefix: &str| needed.iter().any(|n| n.starts_with(prefix));
+    // One linear pass into printable tokens (as `strings` would), then needles
+    // match tokens: a naive window scan per needle took minutes on 100 MB ELFs.
+    let tokens: Vec<&str> = bytes
+        .split(|b| !(b.is_ascii_alphanumeric() || b"_./:-".contains(b)))
+        .filter(|run| run.len() >= 4)
+        .filter_map(|run| std::str::from_utf8(run).ok())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mentions = |word: &str| tokens.iter().any(|t| t.contains(word));
+    if has("libwebkit2gtk") || has("libwebkitgtk") {
+        return "WebKitGTK (Tauri-style)".into();
+    }
+    if has("libQt6") || has("libQt5") {
+        return "Qt".into();
+    }
+    if has("libgtk-4") {
+        return "GTK4".into();
+    }
+    if has("libgtk-3") {
+        return "GTK3".into();
+    }
+    if has("libflutter") {
+        return "Flutter".into();
+    }
+    if mentions("DOTNET_ROOT") {
+        return ".NET".into();
+    }
+    if mentions("Electron") && mentions("chrome://") {
+        return "Electron".into();
+    }
+    // Fingerprint crate *source paths* left in panic/debug strings
+    // (`…/cpui-render-0.1.4/src`, `…/zed/crates/gpui/src`), never bare words:
+    // a bare "slint" matched winc 38 times, yet winc is cpui on winit.
+    // Registry (`/name-0.x`), workspace (`crates/name/src`) and vendored
+    // (`vendor/name`, kantor's `vendor/gpui-pre-wgpu`) layouts.
+    let krate = |name: &str| {
+        mentions(&format!("/{name}-0.")) || mentions(&format!("/{name}-1.")) || mentions(&format!("crates/{name}/src")) || mentions(&format!("vendor/{name}"))
+    };
+    let ui = [
+        ("cpui-render", "cpui"),
+        ("gpui", "gpui"),
+        ("i-slint-core", "slint"),
+        ("iced_core", "iced"),
+        ("iced", "iced"),
+        ("egui", "egui"),
+        ("makepad-platform", "makepad"),
+        ("floem", "floem"),
+        ("freya-core", "freya"),
+        ("winit", "winit"),
+    ]
+    .into_iter()
+    .find(|(name, _)| krate(name))
+    .map(|(_, label)| label);
+    // GPU backends win: tiny-skia also rasterises icons inside GPU apps (kantor).
+    let render = if krate("wgpu") || krate("wgpu-core") || mentions("gfx-rs/wgpu") || mentions("gpui-pre-wgpu") {
+        Some("wgpu")
+    } else if krate("glutin") || krate("femtovg") {
+        Some("GL")
+    } else if krate("softbuffer") || krate("tiny-skia") {
+        Some("CPU-drawn")
+    } else {
+        None
+    };
+    let libc_only = needed.iter().all(|n| ["libc.so", "libm.so", "libdl.so", "libpthread.so", "libgcc_s.so", "librt.so", "libutil.so", "ld-linux"].iter().any(|p| n.starts_with(p)));
+    match (ui, render) {
+        (Some(ui), Some(render)) => format!("Rust native ({ui}, {render})"),
+        (Some(ui), None) => format!("Rust native ({ui})"),
+        _ if libc_only => "self-contained (glibc only)".into(),
+        _ => "native".into(),
+    }
+}
+
 fn read_head(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     fs::File::open(path)?.take(limit).read_to_end(&mut bytes)?;
@@ -364,6 +444,7 @@ pub fn sweep(ledger: &Ledger) -> String {
     let runtime = Runtime::active();
     let mut tally: BTreeMap<String, usize> = BTreeMap::new();
     let mut lines = Vec::new();
+    let mut stacks: Vec<String> = Vec::new();
     for (index, app) in ledger.apps.iter().enumerate() {
         if app.disposition == crate::ledger::Disposition::Archived {
             continue;
@@ -398,6 +479,12 @@ pub fn sweep(ledger: &Ledger) -> String {
                 if !notes.is_empty() {
                     lines.push(format!("{:<22} {worst:<17} {}", app.name, notes.join(" · ")));
                 }
+                // Stack and direct-library count of the primary executable, beside
+                // the latest launch verdict: does the stack predict "just runs"?
+                if let Some((stack, needed)) = paths.first().and_then(|p| describe(p)) {
+                    let launched = app.launch_check.as_ref().and_then(|c| c.best()).map(|r| r.verdict.clone()).unwrap_or_else(|| "-".into());
+                    stacks.push(format!("{:<22} {:<34} {:>3}  {launched}", app.name, stack, needed));
+                }
                 worst
             }
         };
@@ -407,11 +494,24 @@ pub fn sweep(ledger: &Ledger) -> String {
     for (verdict, count) in &tally {
         out.push_str(&format!("  {count:>4}  {verdict}\n"));
     }
+    if !stacks.is_empty() {
+        stacks.sort_by(|a, b| a[23..].cmp(&b[23..]));
+        out.push_str(&format!("\n{:<22} {:<34} {:>3}  {}\n", "Installed app", "UI stack", "lib", "launch check"));
+        out.push_str(&stacks.join("\n"));
+        out.push('\n');
+    }
     if !lines.is_empty() {
         out.push_str("\nFindings\n");
         out.push_str(&lines.join("\n"));
     }
     out
+}
+
+/// The UI stack and DT_NEEDED count of one executable.
+pub(crate) fn describe(path: &Path) -> Option<(String, usize)> {
+    let bytes = read_head(path, 1 << 30).ok()?;
+    let facts = parse_elf(&bytes)?;
+    Some((stack(&bytes, &facts.needed), facts.needed.len()))
 }
 
 fn render(name: &str, runtime: &Runtime, steam: bool, run: bool, note: Option<&str>, reports: &[BinaryReport]) -> String {
@@ -549,6 +649,19 @@ mod tests {
         b.extend(dynamic);
         b.extend(extra);
         b
+    }
+
+    #[test]
+    fn stack_fingerprints_crate_paths_not_bare_words() {
+        let libc = vec!["libc.so.6".to_string(), "libm.so.6".to_string()];
+        // winc: cpui on winit, CPU-drawn; the bare word "slint" must not win.
+        let winc = b"\0islint slint slint\0/home/r/.cargo/registry/src/x/cpui-render-0.1.4/src/lib.rs\0/x/winit-0.30.13/src\0/x/softbuffer-0.4.8/src\0";
+        assert_eq!(stack(winc, &libc), "Rust native (cpui, CPU-drawn)");
+        // kantor: vendored GPUI on wgpu; tiny-skia for icons must not make it CPU-drawn.
+        let kantor = b"\0vendor/gpui-pre-linux/src\0vendor/gpui-pre-wgpu/src\0/x/tiny-skia-0.11.4/src\0";
+        assert_eq!(stack(kantor, &["libfontconfig.so.1".to_string()]), "Rust native (gpui, wgpu)");
+        assert_eq!(stack(b"", &["libwebkit2gtk-4.1.so.0".to_string()]), "WebKitGTK (Tauri-style)");
+        assert_eq!(stack(b"\0plain tool\0", &libc), "self-contained (glibc only)");
     }
 
     #[test]
