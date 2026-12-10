@@ -83,6 +83,8 @@
         buildInputs = with pkgs; [
           fontconfig freetype openssl sqlite zlib bzip2 xz zstd
           glib gtk3 gtk4 libadwaita webkitgtk_4_1 libsoup_3 cairo pango gdk-pixbuf atk
+          # openswarm, kestrel: vte4-sys needs VTE for GTK4.
+          vte-gtk4
           # kestrel: gstreamer-sys needs the gstreamer pkg-config files.
           gst_all_1.gstreamer gst_all_1.gst-plugins-base gst_all_1.gst-plugins-bad
           alsa-lib libpulseaudio dbus udev libxkbcommon wayland libGL vulkan-loader
