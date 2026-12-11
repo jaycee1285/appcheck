@@ -380,7 +380,12 @@ struct Outcome {
     detail: String,
     gui: Option<bool>,
     screenshot: Option<String>,
+    /// The launch context that rendered when the recorded launch did not.
+    winner: Option<launch_check::LaunchContext>,
+    /// That context applied to the real record's launch (`launch-fix` form).
+    suggested_launch: Option<String>,
     needs_libs: Vec<String>,
+    needs_packages: Vec<String>,
 }
 
 impl Outcome {
@@ -460,11 +465,12 @@ impl Pass<'_> {
         let companions: Vec<PathBuf> = recipe.companions.iter().map(|c| dest.with_file_name(file_name(c))).collect();
         let (checked, _, _) = launch_check::run_batch(trial, &[index], self.out, &[], progress, false)?;
         let best = checked.first().and_then(|r| r.runs.iter().find(|run| run.verdict == "renders").or(r.runs.first())).map(|run| (run.context, run.verdict, run.detail.clone(), run.screenshot.clone()));
+        outcome.winner = checked.first().and_then(|r| r.winner.clone());
         reports.extend(checked);
         match best {
             Some((context, "renders", detail, shot)) => {
                 outcome.stage = "launched";
-                outcome.verdict = if context == "fhs" { "renders (fhs only)".into() } else { "renders".into() };
+                outcome.verdict = if matches!(context, "session" | "nix-ld") { "renders".into() } else { format!("renders (via {context})") };
                 outcome.detail = detail;
                 outcome.gui = Some(true);
                 outcome.screenshot = shot.map(|p| p.display().to_string());
@@ -494,6 +500,10 @@ impl Pass<'_> {
                 needs.extend(crate::runtime_probe::missing_under_activated(companion));
             }
             outcome.needs_libs = needs.into_iter().collect();
+            // Which nixpkgs attribute ships each missing library (nix-locate).
+            let mut packages: Vec<String> = outcome.needs_libs.iter().filter_map(|so| crate::nixpkgs_hint::packages_for(so).into_iter().next()).collect();
+            packages.dedup();
+            outcome.needs_packages = packages;
         }
         Ok(outcome)
     }
@@ -619,6 +629,14 @@ pub fn trial_with(ledger: &mut Ledger, only: Option<usize>, options: Options, pr
             }
             let mut outcome = pass.install_and_check(&mut trial, index, ready, &mut reports)?;
             outcome.picked = repo.is_some();
+            // Rewrite a winning context against the real record's own launch, so it
+            // is ready for `launch-fix` once the app is installed for real.
+            if let (Some(ctx), Some(real)) = (&outcome.winner, ledger.apps[index].launch.as_ref()) {
+                if repo.is_none() {
+                    let fix = launch_check::suggest_launch(ctx, &real.program, &real.args);
+                    outcome.suggested_launch = Some(format!("{} {}", fix.program, fix.args.join(" ")));
+                }
+            }
             // A reviewed recipe whose asset vanished upstream (renamed): with
             // --discover, try the repo's current assets instead and say so.
             let vanished = outcome.verdict == "recipe-broken" && outcome.detail.contains("found 0");
@@ -761,11 +779,17 @@ fn save(ledger: &mut Ledger, outcomes: &BTreeMap<usize, Outcome>, table: &str) -
         if let Some(gui) = outcome.gui {
             receipt["gui"] = value(gui);
         }
+        if let Some(fix) = &outcome.suggested_launch {
+            receipt["suggested_launch"] = value(fix);
+        }
         if let Some(shot) = &outcome.screenshot {
             receipt["screenshot"] = value(shot);
         }
         if !outcome.needs_libs.is_empty() {
             receipt["needs_libs"] = value(outcome.needs_libs.iter().map(String::as_str).collect::<Array>());
+            if !outcome.needs_packages.is_empty() {
+                receipt["needs_packages"] = value(outcome.needs_packages.iter().map(String::as_str).collect::<Array>());
+            }
         }
         receipt["system"] = value(&system);
         if table == "trial_candidate" {

@@ -16,6 +16,7 @@
 use crate::ledger::{Ledger, expand_path};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
+    collections::BTreeMap,
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -195,6 +196,60 @@ pub(crate) fn classify(stderr: &str, signal: bool) -> String {
     "exited; see stderr".into()
 }
 
+/// One way of launching: environment to set, environment to drop, and a program
+/// prefix (`appimage-run`, `steam-run`). Contexts chain: a prefix found necessary
+/// (tmop needed appimage-run) carries into later retries (and X11).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LaunchContext {
+    pub name: &'static str,
+    pub set: Vec<(String, String)>,
+    pub unset: Vec<String>,
+    /// (name written into a launch record, resolved path used to run it)
+    pub prefix: Vec<(String, PathBuf)>,
+}
+
+impl LaunchContext {
+    fn retry(&self, name: &'static str) -> Self {
+        Self { name, ..self.clone() }
+    }
+    fn with_set(mut self, key: &str, value: &str) -> Self {
+        self.set.retain(|(k, _)| k != key);
+        self.unset.retain(|k| k != key);
+        self.set.push((key.into(), value.into()));
+        self
+    }
+    fn with_unset(mut self, key: &str) -> Self {
+        self.set.retain(|(k, _)| k != key);
+        if !self.unset.iter().any(|k| k == key) {
+            self.unset.push(key.into());
+        }
+        self
+    }
+}
+
+/// John's real session variables, as labwc exports them to every app `o` starts
+/// (`~/.config/labwc/environment`, or APPTRACK_SESSION_ENV). labwc never sets
+/// XDG_SESSION_TYPE; apps that insist on it fail in the real session, so the
+/// baseline must not invent it. Lines that expand variables are skipped.
+pub(crate) fn session_env() -> Vec<(String, String)> {
+    let path = std::env::var("APPTRACK_SESSION_ENV").map(|p| expand_path(&p)).unwrap_or_else(|_| expand_path("~/.config/labwc/environment"));
+    parse_session_env(&fs::read_to_string(path).unwrap_or_default())
+}
+
+pub(crate) fn parse_session_env(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let (key, value) = l.strip_prefix("export ").unwrap_or(l).split_once('=')?;
+            let value = value.trim().trim_matches('"').trim_matches('\'');
+            let key = key.trim();
+            let ours = ["PATH", "HOME", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"].contains(&key);
+            (!ours && !value.contains('$') && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')).then(|| (key.to_string(), value.to_string()))
+        })
+        .collect()
+}
+
 #[derive(Debug)]
 pub(crate) struct Run {
     pub context: &'static str,
@@ -206,7 +261,7 @@ pub(crate) struct Run {
     pub seconds: f32,
 }
 
-fn sandboxed(stage: &Stage, home: &Path, program: &str, args: &[String], fhs: Option<&Path>) -> Command {
+fn sandboxed(stage: &Stage, home: &Path, program: &str, args: &[String], context: &LaunchContext) -> Command {
     let runtime = stage.runtime.path();
     let mut command = Command::new("bwrap");
     command.args(["--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]);
@@ -240,19 +295,20 @@ fn sandboxed(stage: &Stage, home: &Path, program: &str, args: &[String], fhs: Op
         command.arg("--unshare-net");
     }
     command.args(["--unshare-pid", "--die-with-parent", "--clearenv"]);
-    let mut set = |key: &str, val: &std::ffi::OsStr| {
-        command.arg("--setenv").arg(key).arg(val);
+    // Built as a map so a context can override or drop any variable.
+    let mut env: BTreeMap<String, std::ffi::OsString> = BTreeMap::new();
+    let mut put = |key: &str, val: &std::ffi::OsStr| {
+        env.insert(key.to_string(), val.to_os_string());
     };
-    set("HOME", home.as_os_str());
-    set("XDG_CONFIG_HOME", home.join(".config").as_os_str());
-    set("XDG_DATA_HOME", home.join(".local/share").as_os_str());
-    set("XDG_CACHE_HOME", home.join(".cache").as_os_str());
-    set("XDG_STATE_HOME", home.join(".local/state").as_os_str());
-    set("XDG_RUNTIME_DIR", runtime.as_os_str());
-    set("WAYLAND_DISPLAY", "wayland-0".as_ref());
-    set("XDG_SESSION_TYPE", "wayland".as_ref());
+    put("HOME", home.as_os_str());
+    put("XDG_CONFIG_HOME", home.join(".config").as_os_str());
+    put("XDG_DATA_HOME", home.join(".local/share").as_os_str());
+    put("XDG_CACHE_HOME", home.join(".cache").as_os_str());
+    put("XDG_STATE_HOME", home.join(".local/state").as_os_str());
+    put("XDG_RUNTIME_DIR", runtime.as_os_str());
+    put("WAYLAND_DISPLAY", "wayland-0".as_ref());
     if let Some(display) = stage.x_display() {
-        set("DISPLAY", display.as_ref());
+        put("DISPLAY", display.as_ref());
     }
     // A candidate library set is usually an out-link symlink (often under /tmp,
     // which the sandbox hides); pass its resolved store paths instead.
@@ -262,30 +318,43 @@ fn sandboxed(stage: &Stage, home: &Path, program: &str, args: &[String], fhs: Op
             .filter(|d| !d.is_empty())
             .map(|d| fs::canonicalize(d).map(|p| p.display().to_string()).unwrap_or_else(|_| d.to_string()))
             .collect();
-        set("NIX_LD_LIBRARY_PATH", resolved.join(":").as_ref());
+        put("NIX_LD_LIBRARY_PATH", resolved.join(":").as_ref());
     }
     for key in ["PATH", "LANG", "LC_ALL", "NIX_LD", "XDG_DATA_DIRS", "LOCALE_ARCHIVE", "FONTCONFIG_FILE"] {
         if let Some(val) = std::env::var_os(key) {
-            set(key, &val);
+            put(key, &val);
         }
     }
+    // John's real session first (what `o` sees), then this context's changes.
+    for (key, value) in session_env() {
+        env.insert(key, value.into());
+    }
+    for (key, value) in &context.set {
+        env.insert(key.clone(), value.into());
+    }
+    for key in &context.unset {
+        env.remove(key);
+    }
+    for (key, value) in &env {
+        command.arg("--setenv").arg(key).arg(value);
+    }
     command.args(["--", "dbus-run-session", "--"]);
-    if let Some(fhs) = fhs {
-        command.arg(fhs);
+    for (_, path) in &context.prefix {
+        command.arg(path);
     }
     command.arg(program).args(args);
     command
 }
 
-fn run_once(stage: &Stage, program: &str, args: &[String], fhs: Option<&Path>, shot: &Path) -> Result<Run> {
-    let context = if fhs.is_some() { "fhs" } else { "nix-ld" };
+fn run_once(stage: &Stage, program: &str, args: &[String], ctx: &LaunchContext, shot: &Path) -> Result<Run> {
+    let context = ctx.name;
     let home = stage.runtime.path().join(format!("home-{context}"));
     let _ = fs::remove_dir_all(&home);
     fs::create_dir_all(home.join(".config"))?;
     let stderr_path = stage.runtime.path().join(format!("stderr-{context}"));
     let before = stage.windows();
     let started = Instant::now();
-    let mut child = sandboxed(stage, &home, program, args, fhs)
+    let mut child = sandboxed(stage, &home, program, args, ctx)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(fs::File::create(&stderr_path)?)
@@ -333,7 +402,7 @@ fn run_once(stage: &Stage, program: &str, args: &[String], fhs: Option<&Path>, s
             if status.success() {
                 ("exited-cleanly", "exited 0 without staying up (a launcher, CLI, or single-instance handoff)".into())
             } else {
-                ("failed", format!("{status}: {}", classify(&stderr, signal)))
+                ("failed", format!("{status}: {}", crate::nixpkgs_hint::annotate(&classify(&stderr, signal))))
             }
         }
     };
@@ -347,6 +416,44 @@ pub(crate) struct AppReport {
     pub args: Vec<String>,
     pub sha256: Option<String>,
     pub runs: Vec<Run>,
+    /// The launch that rendered when the recorded one did not.
+    pub suggested: Option<SuggestedLaunch>,
+    /// The context that rendered, so a trial can rewrite the launch for the real record.
+    pub winner: Option<LaunchContext>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SuggestedLaunch {
+    pub context: &'static str,
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+/// Rewrite a recorded launch (`program`, `args`, ledger form) for a context:
+/// `env -u X K=V … <prefix> program args`, prefixes by bare name.
+pub(crate) fn suggest_launch(ctx: &LaunchContext, program: &str, args: &[String]) -> SuggestedLaunch {
+    let mut words: Vec<String> = Vec::new();
+    for key in &ctx.unset {
+        words.push("-u".into());
+        words.push(key.clone());
+    }
+    for (key, value) in &ctx.set {
+        words.push(format!("{key}={value}"));
+    }
+    // A launch already wrapped in appimage-run keeps it once.
+    for (name, _) in &ctx.prefix {
+        if program != name && !args.iter().any(|a| a == name) {
+            words.push(name.clone());
+        }
+    }
+    words.push(program.to_string());
+    words.extend(args.iter().cloned());
+    if ctx.set.is_empty() && ctx.unset.is_empty() {
+        let program = words.remove(0);
+        SuggestedLaunch { context: ctx.name, program, args: words }
+    } else {
+        SuggestedLaunch { context: ctx.name, program: "env".into(), args: words }
+    }
 }
 
 fn sha256(path: &Path) -> Option<String> {
@@ -379,13 +486,62 @@ fn check_app(stage: &Stage, ledger: &Ledger, index: usize, out: &Path, fhs: Opti
     };
     let slug: String = app.name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
     let program_text = program.to_string_lossy().into_owned();
-    let mut runs = vec![run_once(stage, &program_text, &args, None, &out.join(format!("{slug}.png")))?];
     let is_appimage = artifact.as_ref() != Some(&program);
-    if runs[0].verdict != "renders" && !is_appimage {
-        if let Some(fhs) = fhs {
-            runs.push(run_once(stage, &program_text, &args, Some(fhs), &out.join(format!("{slug}-fhs.png")))?);
+    let shot = |ctx: &LaunchContext| out.join(if ctx.name == "session" { format!("{slug}.png") } else { format!("{slug}-{}.png", ctx.name) });
+
+    // The ladder. Each step only runs while nothing has rendered, and inherits
+    // what earlier steps found necessary (an appimage-run prefix).
+    let mut ctx = LaunchContext { name: "session", ..Default::default() };
+    let mut runs = vec![run_once(stage, &program_text, &args, &ctx, &shot(&ctx))?];
+    let rendered = |runs: &[Run]| runs.iter().any(|r| r.verdict == "renders");
+    let mut winner: Option<LaunchContext> = None;
+    // 1. An AppImage launched directly: route it through appimage-run.
+    if !rendered(&runs) && runs[0].detail.contains("needs appimage-run") {
+        if let Some(runner) = on_path("appimage-run") {
+            ctx = ctx.retry("appimage-run");
+            ctx.prefix.push(("appimage-run".into(), runner));
+            runs.push(run_once(stage, &program_text, &args, &ctx, &shot(&ctx))?);
+            if rendered(&runs) {
+                winner = Some(ctx.clone());
+            }
         }
     }
+    // 2. labwc never sets XDG_SESSION_TYPE; some apps will not pick Wayland without it.
+    if !rendered(&runs) && !session_env().iter().any(|(k, _)| k == "XDG_SESSION_TYPE") {
+        let attempt = ctx.retry("wayland-session").with_set("XDG_SESSION_TYPE", "wayland");
+        runs.push(run_once(stage, &program_text, &args, &attempt, &shot(&attempt))?);
+        if rendered(&runs) {
+            winner = Some(attempt);
+        }
+    }
+    // 3. Force X11 through Xwayland: tmop's bundled glutin rejects Wayland windows.
+    if !rendered(&runs) && stage.x_display().is_some() {
+        let attempt = ctx
+            .retry("xwayland")
+            .with_unset("WAYLAND_DISPLAY")
+            .with_unset("NIXOS_OZONE_WL")
+            .with_set("XDG_SESSION_TYPE", "x11")
+            .with_set("QT_QPA_PLATFORM", "xcb")
+            .with_set("GDK_BACKEND", "x11")
+            .with_set("SDL_VIDEODRIVER", "x11")
+            .with_set("ELECTRON_OZONE_PLATFORM_HINT", "x11");
+        runs.push(run_once(stage, &program_text, &args, &attempt, &shot(&attempt))?);
+        if rendered(&runs) {
+            winner = Some(attempt);
+        }
+    }
+    // 4. An FHS environment, for native binaries only (AppImages bring their own).
+    if !rendered(&runs) && !is_appimage {
+        if let Some(fhs) = fhs {
+            let mut attempt = ctx.retry("fhs");
+            attempt.prefix.push(("steam-run".into(), fhs.to_path_buf()));
+            runs.push(run_once(stage, &program_text, &args, &attempt, &shot(&attempt))?);
+            if rendered(&runs) {
+                winner = Some(attempt);
+            }
+        }
+    }
+    let suggested = winner.as_ref().map(|ctx| suggest_launch(ctx, &launch.program, &launch.args));
     Ok(AppReport {
         index,
         name: app.name.clone(),
@@ -393,6 +549,8 @@ fn check_app(stage: &Stage, ledger: &Ledger, index: usize, out: &Path, fhs: Opti
         args,
         sha256: artifact.as_deref().and_then(sha256),
         runs,
+        suggested,
+        winner,
     })
 }
 
@@ -437,6 +595,42 @@ pub(crate) fn run_batch(ledger: &mut Ledger, indices: &[usize], out: &Path, extr
         write_sheet(out, &reports, &skipped)?;
     }
     Ok((reports, skipped, fhs.is_some()))
+}
+
+/// Show, and with `apply` write, the launch the ladder found when the recorded one
+/// did not render. The receipt keeps the old launch for reversal.
+pub fn launch_fix(ledger: &mut Ledger, index: usize, apply: bool) -> Result<String> {
+    let app = &ledger.apps[index];
+    let fix = app
+        .launch_check
+        .as_ref()
+        .and_then(|c| c.suggested_launch.clone())
+        .with_context(|| format!("No suggested launch for {}; run `apptrack {} launch-check` first", app.name, app.name))?;
+    let old = app.launch.clone().context("No launch recorded")?;
+    let describe = |program: &str, args: &[String]| format!("{program} {}", args.join(" ")).trim().to_string();
+    let text = format!(
+        "{}\nnow:      {}\nrenders via {}: {}",
+        app.name,
+        describe(&old.program, &old.args),
+        fix.context,
+        describe(&fix.program, &fix.args)
+    );
+    if !apply {
+        return Ok(format!("{text}\n\nRerun with --apply to write it."));
+    }
+    let mut doc = ledger.document();
+    let record = doc["apps"].as_array_of_tables_mut().context("apps must be tables")?.get_mut(index).context("Missing app")?;
+    record["launch"]["program"] = value(&fix.program);
+    record["launch"]["args"] = value(fix.args.iter().map(String::as_str).collect::<toml_edit::Array>());
+    if let Some(check) = record.get_mut("launch_check").and_then(Item::as_table_mut) {
+        check.remove("suggested_launch");
+        check["fixed_from_program"] = value(&old.program);
+        check["fixed_from_args"] = value(old.args.iter().map(String::as_str).collect::<toml_edit::Array>());
+        check["fixed_at_unix"] = value(crate::update::timestamp());
+    }
+    let _lock = ledger.write_lock()?;
+    ledger.save_locked(doc)?;
+    Ok(format!("{text}\n\nApplied. The old launch is kept in [apps.launch_check] fixed_from_*."))
 }
 
 /// Every non-archived app whose recorded launch is a GUI, or the one `query` names.
@@ -503,6 +697,13 @@ fn save(ledger: &mut Ledger, reports: &[AppReport]) -> Result<()> {
             runs.push(entry);
         }
         receipt["runs"] = Item::ArrayOfTables(runs);
+        if let Some(suggested) = &report.suggested {
+            let mut table = Table::new();
+            table["context"] = value(suggested.context);
+            table["program"] = value(&suggested.program);
+            table["args"] = value(suggested.args.iter().map(String::as_str).collect::<toml_edit::Array>());
+            receipt["suggested_launch"] = Item::Table(table);
+        }
         app["launch_check"] = Item::Table(receipt);
     }
     let _lock = ledger.write_lock()?;
@@ -554,10 +755,11 @@ fn summary(out: &Path, reports: &[AppReport], skipped: &[String], fhs: bool) -> 
     let mut lines = Vec::new();
     for report in reports {
         let first = &report.runs[0];
-        let fhs_run = report.runs.get(1);
         *counts.entry(first.verdict).or_insert(0) += 1;
-        let tail = fhs_run.map(|r| format!(" · fhs: {}", r.verdict)).unwrap_or_default();
-        lines.push(format!("{:<22} {:<16} {}{tail}", report.name, first.verdict, first.detail));
+        // The ladder's later steps, by name; the fix if one rendered.
+        let tail: String = report.runs[1..].iter().map(|r| format!(" · {}: {}", r.context, r.verdict)).collect();
+        let fix = report.suggested.as_ref().map(|s| format!("\n{:<22} fix: {} {} (apptrack {} launch-fix --apply)", "", s.program, s.args.join(" "), report.name)).unwrap_or_default();
+        lines.push(format!("{:<22} {:<16} {}{tail}{fix}", report.name, first.verdict, first.detail));
     }
     let mut text = format!("Launch check · {} app(s){}\n", reports.len(), if fhs { "" } else { " · no FHS retry (steam-run not on PATH)" });
     for (verdict, count) in counts {
@@ -582,6 +784,34 @@ mod tests {
         assert_eq!(parse_lswt(json), [("io.github.xevrion.hatchzip".to_string(), "HatchZip".to_string())]);
         assert_eq!(parse_lswt(r#"[{"app_id":"x","title":"y"}]"#), [("x".to_string(), "y".to_string())]);
         assert!(parse_lswt("not json").is_empty());
+    }
+
+    #[test]
+    fn session_env_mirrors_labwc_without_expansions_or_our_own_keys() {
+        let labwc = "MOZ_ENABLE_WAYLAND=1\nQT_QPA_PLATFORM=wayland\nexport QT_WAYLAND_DISABLE_WINDOWDECORATION=\"0\"\nXDG_CURRENT_DESKTOP=labwc:wlroots\nPATH=$HOME/bin:$PATH\n# comment\n\nWAYLAND_DISPLAY=wayland-1\n";
+        let env = parse_session_env(labwc);
+        assert!(env.contains(&("QT_QPA_PLATFORM".into(), "wayland".into())));
+        assert!(env.contains(&("QT_WAYLAND_DISABLE_WINDOWDECORATION".into(), "0".into())));
+        assert!(env.contains(&("XDG_CURRENT_DESKTOP".into(), "labwc:wlroots".into())));
+        assert!(!env.iter().any(|(k, _)| k == "PATH" || k == "WAYLAND_DISPLAY"), "{env:?}");
+        assert!(!env.iter().any(|(k, _)| k == "XDG_SESSION_TYPE"), "labwc does not set it, so neither may we");
+    }
+
+    #[test]
+    fn suggested_launches_reproduce_the_hand_fixes() {
+        // ghostex: an AppImage launched directly; appimage-run alone renders.
+        let mut ctx = LaunchContext { name: "appimage-run", ..Default::default() };
+        ctx.prefix.push(("appimage-run".into(), PathBuf::from("/run/current-system/sw/bin/appimage-run")));
+        let ghostex = suggest_launch(&ctx, "~/.local/bin/ghostex", &[]);
+        assert_eq!((ghostex.program.as_str(), ghostex.args.as_slice()), ("appimage-run", ["~/.local/bin/ghostex".to_string()].as_slice()));
+        // tmop: appimage-run *and* X11, carried forward through the ladder.
+        let x11 = ctx.retry("xwayland").with_unset("WAYLAND_DISPLAY").with_set("QT_QPA_PLATFORM", "xcb");
+        let tmop = suggest_launch(&x11, "~/.local/bin/tmop", &[]);
+        assert_eq!(tmop.program, "env");
+        assert_eq!(tmop.args, ["-u", "WAYLAND_DISPLAY", "QT_QPA_PLATFORM=xcb", "appimage-run", "~/.local/bin/tmop"]);
+        // An existing appimage-run launch is not wrapped twice.
+        let again = suggest_launch(&x11, "appimage-run", &["~/.local/bin/tmop".into()]);
+        assert_eq!(again.args, ["-u", "WAYLAND_DISPLAY", "QT_QPA_PLATFORM=xcb", "appimage-run", "~/.local/bin/tmop"]);
     }
 
     #[test]

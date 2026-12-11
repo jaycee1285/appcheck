@@ -158,6 +158,15 @@ pub fn runs_section(app: &App) -> String {
         for run in &check.runs {
             lines.push(format!("launch check ({}) {}: {}", run.context, run.verdict, run.detail));
         }
+        if let Some(fix) = &check.suggested_launch {
+            lines.push(format!(
+                "renders via {}: launch `{} {}` · apply with `apptrack {} launch-fix --apply`",
+                fix.context,
+                fix.program,
+                fix.args.join(" "),
+                app.name
+            ));
+        }
         lines.push(format!(
             "checked {}{}{}",
             ago(check.checked_at_unix),
@@ -184,8 +193,17 @@ pub fn runs_section(app: &App) -> String {
                 None => "",
             }
         ));
+        if let Some(fix) = &trial.suggested_launch {
+            lines.push(format!("  rendered only with launch `{fix}`; after installing, `apptrack {} launch-check` then `launch-fix --apply`", app.name));
+        }
         if !trial.needs_libs.is_empty() {
             lines.push(format!("  needs from nix-ld: {}", trial.needs_libs.join(", ")));
+            if !trial.needs_packages.is_empty() {
+                lines.push(format!(
+                    "  add to nix-ld: {} (`apptrack nix-ld-suggest` for the block)",
+                    trial.needs_packages.iter().map(|p| format!("pkgs.{p}")).collect::<Vec<_>>().join(", ")
+                ));
+            }
         }
     }
     // Self-sufficiency: what the installed executable asks of the system up front.

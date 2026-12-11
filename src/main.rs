@@ -13,6 +13,7 @@ mod gitlab_strategy;
 mod intake;
 mod launch_check;
 mod ledger;
+mod nixpkgs_hint;
 mod nix_strategy;
 mod nix_discovery;
 mod nix_migrate;
@@ -266,6 +267,20 @@ fn main() -> Result<()> {
         [query, command] if command == "source" => {
             let index = ledger.find(query)?;
             println!("{}", intake::configure_source(&mut ledger, index, &dialog::Console)?);
+            Ok(())
+        }
+        [command] if command == "nix-ld-suggest" => {
+            println!("{}", nixpkgs_hint::suggest(&ledger));
+            Ok(())
+        }
+        [query, command] if command == "launch-fix" => {
+            let index = ledger.find(query)?;
+            println!("{}", launch_check::launch_fix(&mut ledger, index, false)?);
+            Ok(())
+        }
+        [query, command, flag] if command == "launch-fix" && flag == "--apply" => {
+            let index = ledger.find(query)?;
+            println!("{}", launch_check::launch_fix(&mut ledger, index, true)?);
             Ok(())
         }
         [command] if command == "archive-unrunnable" => {

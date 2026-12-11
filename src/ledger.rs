@@ -70,6 +70,17 @@ pub struct LaunchCheck {
     pub system: String,
     #[serde(default)]
     pub runs: Vec<LaunchRun>,
+    /// The launch that rendered when the recorded one did not (`launch-fix`).
+    pub suggested_launch: Option<SuggestedLaunch>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct SuggestedLaunch {
+    #[serde(default)]
+    pub context: String,
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -103,6 +114,11 @@ pub struct Trial {
     /// Sonames the activated nix-ld lacks for this binary's DT_NEEDED closure.
     #[serde(default)]
     pub needs_libs: Vec<String>,
+    /// nixpkgs attributes shipping `needs_libs`, from nix-locate (`pkgs.` omitted).
+    #[serde(default)]
+    pub needs_packages: Vec<String>,
+    /// The launch that rendered in the trial, in the real record's terms.
+    pub suggested_launch: Option<String>,
 }
 
 impl Trial {
