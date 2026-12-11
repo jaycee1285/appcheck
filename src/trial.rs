@@ -197,7 +197,7 @@ fn default_launch(dest: &Path, installer: &str) -> Table {
 pub(crate) fn rank_assets(names: &[String]) -> Vec<(String, &'static str)> {
     let mut ranked: Vec<(u8, String, &'static str)> = names
         .iter()
-        .filter(|n| crate::intake::matches_machine(n) || n.ends_with("_amd64.deb"))
+        .filter(|n| crate::intake::matches_machine(n))
         .filter_map(|n| crate::intake::installer(n).map(|kind| (n, kind)))
         .filter(|(n, _)| !n.to_ascii_lowercase().contains("debug"))
         .map(|(n, kind)| {

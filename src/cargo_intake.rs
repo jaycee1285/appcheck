@@ -242,11 +242,18 @@ pub fn configure(ledger: &mut Ledger, index: usize, dialog: &dyn Dialog) -> Resu
         }
     }
     dialog.message(format!("Review Cargo install\n{} {version}\nsource {route} · package {}\nbinary {bin} → {target}\n{launch_note}\nNo installation yet.", app.name, selected.package));
-    match dialog.choose("Save or install", &["Save recipe only".into(), "Save and install".into(), "Cancel".into()], None)? {
+    let choices = ["Save recipe only".into(), "Save and install".into(), "Save and try (throwaway build + launch check)".into(), "Cancel".into()];
+    match dialog.choose("Save or install", &choices, None)? {
         Some(0) => { if app.recipe.is_some() { ledger.replace_recipe(&reviewed)?; } else { ledger.register_recipe(&reviewed)?; } Ok(format!("{} Cargo recipe saved; nothing installed.", app.name)) }
         Some(1) => {
             if app.recipe.is_some() { ledger.replace_recipe(&reviewed)?; } else { ledger.register_recipe(&reviewed)?; }
             crate::dialog::install_one(ledger, index, dialog)
+        }
+        Some(2) => {
+            if app.recipe.is_some() { ledger.replace_recipe(&reviewed)?; } else { ledger.register_recipe(&reviewed)?; }
+            dialog.message("Recipe saved. Building it in a throwaway tree; nothing installed for real…".into());
+            let options = crate::trial::Options { discover: true, cargo: true, ..Default::default() };
+            crate::trial::trial_with(ledger, Some(index), options, &|line| dialog.message(line), dialog.cancel_flag())
         }
         _ => Ok("Cargo source review cancelled; nothing saved.".into()),
     }

@@ -152,7 +152,7 @@ pub(crate) fn matches_machine(name: &str) -> bool {
     arch.iter().any(|a| name.contains(a))
         && (name.contains("linux")
             || name.ends_with(".appimage")
-            || (name.contains("amd64") && (name.ends_with(".tar.gz") || name.ends_with(".tar.xz"))))
+            || (name.contains("amd64") && (name.ends_with(".tar.gz") || name.ends_with(".tar.xz") || name.ends_with(".deb"))))
 }
 
 /// Offer the archive's other executables (a GUI beside its CLI) for install
@@ -749,6 +749,8 @@ fn interactive_with_release(
             &[
                 "Save recipe only".into(),
                 "Save and install".into(),
+                // John, 2026-12-11: `a` stays add; trying is one choice at the end.
+                "Save and try (throwaway install + launch check)".into(),
                 "Cancel".into(),
             ],
             None,
@@ -756,6 +758,7 @@ fn interactive_with_release(
         let action = match action {
             Some(0) => "s",
             Some(1) => "i",
+            Some(2) => "t",
             _ => return cancel(),
         };
         if dialog.cancelled() {
@@ -775,6 +778,11 @@ fn interactive_with_release(
                 "{} saved with its update recipe. No executable changed; use u or G to install later.",
                 app.name
             ));
+        }
+        if action == "t" {
+            say!(dialog, "\nRecipe saved. Trying it in a throwaway tree; nothing lands in {bin_dir}…");
+            let options = crate::trial::Options { discover: true, cargo: true, ..Default::default() };
+            return crate::trial::trial_with(ledger, Some(plan.index), options, &|line| dialog.message(line), dialog.cancel_flag());
         }
         if plan.up_to_date {
             return Ok(format!(
@@ -935,6 +943,8 @@ mod tests {
             assert!(matches_machine("microneo-1.1.27-linux64.tar.gz"));
             assert!(matches_machine("ferrite-linux-x64.tar.gz"));
             assert!(matches_machine("leaftop_1.0_amd64.tar.gz"));
+            assert!(matches_machine("hatchzip_amd64.deb"), "a Debian amd64 package is a platform match");
+            assert!(!matches_machine("hatchzip_arm64.deb"));
             assert!(!matches_machine("termide-x86_64-apple-darwin.tar.gz"));
             assert!(!matches_machine("tool-windows-x64.zip"));
         }
