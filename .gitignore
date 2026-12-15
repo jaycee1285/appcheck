@@ -16,3 +16,6 @@ result-*
 /apptrack-kot/app/build/
 /apptrack-kot/local.properties
 /apptrack-kot/.kotlin/
+
+# Review pages (tools/goals-review.ts)
+/build/

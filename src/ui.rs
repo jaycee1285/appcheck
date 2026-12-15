@@ -186,6 +186,7 @@ enum Mode {
         editing: Option<usize>,
     },
     Task(Box<crate::ui_task::Task>),
+    Goals(Box<crate::ui_goals::GoalsView>),
     Archive {
         app: usize,
         reason: String,
@@ -576,6 +577,10 @@ fn draw(frame: &mut Frame, ledger: &Ledger, state: &mut State, rows: &[Row]) {
             android_editor(frame, &view.catalog.apps[*app], *field, *disposition, description, reason);
             return;
         }
+        Mode::Goals(view) => {
+            view.draw(frame);
+            return;
+        }
         _ => {}
     }
     let digits = count_digits(ledger);
@@ -708,7 +713,7 @@ fn draw(frame: &mut Frame, ledger: &Ledger, state: &mut State, rows: &[Row]) {
         areas[2],
     );
     frame.render_widget(
-        Paragraph::new("↑↓ move  →← fold  Enter inspect\na add  Shift-A Android  e edit  c check  r release  i install  / search  ? help")
+        Paragraph::new("↑↓ move  →← fold  Enter inspect\na add  A Android  d drivers  e edit  c check  r release  i install  / search  ? help")
             .style(Style::default().add_modifier(Modifier::DIM)),
         areas[3],
     );
@@ -728,7 +733,7 @@ fn draw(frame: &mut Frame, ledger: &Ledger, state: &mut State, rows: &[Row]) {
                 Line::raw("c          Check all source routes"),
                 Line::raw("r          Check release artifacts"),
                 Line::raw("U / C      Using / Considering"),
-                Line::raw("x          Archive with reason"),
+                Line::raw("x / d      Archive with reason / Daily drivers"),
                 Line::raw("o / L      Launch / headless launch check"),
                 Line::raw("T          Trial install (throwaway) + check"),
                 Line::raw("u / i      Update / install selected"),
@@ -872,7 +877,7 @@ fn draw(frame: &mut Frame, ledger: &Ledger, state: &mut State, rows: &[Row]) {
                 9,
             );
         }
-        Mode::Android(_) | Mode::AndroidEdit { .. } | Mode::Browse => {}
+        Mode::Android(_) | Mode::AndroidEdit { .. } | Mode::Goals(_) | Mode::Browse => {}
     }
 }
 
@@ -977,6 +982,12 @@ fn handle(
     match &mut state.mode {
         Mode::Task(task) => {
             task.key(key);
+            return Ok(false);
+        }
+        Mode::Goals(view) => {
+            if let crate::ui_goals::Outcome::Back = view.key(key, ledger) {
+                state.mode = Mode::Browse;
+            }
             return Ok(false);
         }
         Mode::Android(view) => {
@@ -1389,6 +1400,9 @@ fn handle(
                 },
             )));
         }
+        KeyCode::Char('d') => {
+            state.mode = Mode::Goals(Box::new(crate::ui_goals::GoalsView::open(ledger, app)));
+        }
         KeyCode::Char('m') if app.is_some() => {
             let index = app.unwrap();
             state.mode = Mode::Task(Box::new(crate::ui_task::Task::start(
@@ -1707,6 +1721,26 @@ mod tests {
     }
 
     #[test]
+    fn daily_drivers_opens_on_the_selected_apps_alternatives_in_a_quarter() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("a.toml");
+        std::fs::write(&path, "schema_version = 1\n[[goals]]\nid = 'file-manager'\nname = 'File manager'\n\n[[apps]]\nidentity = 'name:thunar'\nname = 'thunar'\ncategory = 'Files'\ndisposition = 'using'\n[apps.goals]\n'file-manager:gui' = { current = true, light = 2 }\n\n[[apps]]\nidentity = 'name:yazi'\nname = 'yazi'\ncategory = 'Files'\ndisposition = 'archived'\n[apps.goals]\n'file-manager:tui' = { light = 3, because = 'too clever' }\n\n[inbox]\n[[inbox.nix]]\nname = 'nnn'\ndisposition = 'using'\n[inbox.nix.goals]\n'file-manager:tui' = {}\n")?;
+        let ledger = Ledger::open(&path)?;
+        let mut state = State::default();
+        state.mode = Mode::Goals(Box::new(crate::ui_goals::GoalsView::open(&ledger, Some(0))));
+        let text = render(&ledger, &mut state, 87, 22)?.join("\n");
+        assert!(text.contains("▾ File manager"), "{text}");
+        assert!(text.contains("gui ● thunar"), "goal row shows the daily driver: {text}");
+        assert!(text.contains("thunar ◆ daily"), "{text}");
+        assert!(text.contains("nnn (nix)"), "inbox alternatives are listed: {text}");
+        assert!(text.contains("why: too clever"), "{text}");
+        let nnn = text.lines().position(|l| l.contains("nnn")).unwrap();
+        let yazi = text.lines().position(|l| l.contains("yazi")).unwrap();
+        assert!(nnn < yazi, "untried sorts above hated: {text}");
+        Ok(())
+    }
+
+    #[test]
     fn help_names_source_scope_without_exceeding_the_quarter_tile() -> Result<()> {
         let (_dir, ledger) = ledger_fixture()?;
         let mut state = State::default();
@@ -1862,6 +1896,7 @@ mod tests {
                 },
             ),
             ("task", Mode::Task(Box::new(task))),
+            ("goals", Mode::Goals(Box::new(crate::ui_goals::GoalsView::open(&ledger, None)))),
         ];
         // The real ledger's 19 categories must still browse in a quarter.
         let (_wide_dir, wide) = wide_ledger_fixture()?;

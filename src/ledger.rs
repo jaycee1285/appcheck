@@ -453,7 +453,7 @@ impl Ledger {
         Ok(())
     }
 
-    fn save(&mut self, doc: DocumentMut) -> Result<()> {
+    pub(crate) fn save(&mut self, doc: DocumentMut) -> Result<()> {
         let _lock = self.write_lock()?;
         self.save_locked(doc)
     }
